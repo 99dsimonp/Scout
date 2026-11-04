@@ -3,6 +3,9 @@ import re
 import unittest
 from pathlib import Path
 
+from scout.comment_request import COMMENT_REQUEST_SCHEMA
+from scout.deduplication import SELECTION_SCHEMA
+from scout.risk import RISK_SCHEMA
 from scout.schema import (
     BITBUCKET_COMMENT_MAX_LENGTH,
     ReviewValidationError,
@@ -661,6 +664,38 @@ class SchemaTests(unittest.TestCase):
             with self.subTest(schema=str(schema_path.relative_to(root))):
                 schema = json.loads(schema_path.read_text(encoding="utf-8"))
                 check_patterns(schema, "$")
+
+    def test_provider_schemas_do_not_use_union_type_arrays(self):
+        # The Claude CLI compiles --json-schema with Ajv strictTypes, which rejects a
+        # type list such as ["string", "number"] and stops before the API call. Ajv
+        # accepts a two-entry list that adds "null", so ["object", "null"] is kept.
+        root = Path(__file__).resolve().parents[1]
+        schemas = {
+            "config/review.schema.json": json.loads(
+                (root / "config/review.schema.json").read_text(encoding="utf-8")
+            ),
+            "SELECTION_SCHEMA": SELECTION_SCHEMA,
+            "RISK_SCHEMA": RISK_SCHEMA,
+            "COMMENT_REQUEST_SCHEMA": COMMENT_REQUEST_SCHEMA,
+        }
+
+        def check_types(schema, path):
+            if isinstance(schema, dict):
+                types = schema.get("type")
+                if isinstance(types, list):
+                    self.assertTrue(
+                        len(types) == 2 and "null" in types,
+                        "{}.type {} is a union type; use anyOf".format(path, types),
+                    )
+                for key, value in schema.items():
+                    check_types(value, "{}.{}".format(path, key))
+            elif isinstance(schema, list):
+                for index, value in enumerate(schema):
+                    check_types(value, "{}[{}]".format(path, index))
+
+        for name, schema in schemas.items():
+            with self.subTest(schema=name):
+                check_types(schema, "$")
 
     def test_approve_cannot_have_annotations(self):
         payload = valid_review()

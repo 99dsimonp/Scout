@@ -1009,7 +1009,7 @@ Initial schema outline:
             "properties": {
               "title": { "type": "string", "minLength": 1 },
               "type": { "type": "string", "enum": ["BOOLEAN", "DATE", "DURATION", "LINK", "NUMBER", "PERCENTAGE", "TEXT"] },
-              "value": { "type": ["string", "number", "boolean"] }
+              "value": { "anyOf": [{ "type": "string" }, { "type": "number" }, { "type": "boolean" }] }
             }
           }
         }

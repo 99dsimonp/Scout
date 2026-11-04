@@ -29,7 +29,7 @@
                 "type": "string",
                 "enum": ["BOOLEAN", "DATE", "DURATION", "LINK", "NUMBER", "PERCENTAGE", "TEXT"]
               },
-              "value": { "type": ["string", "number", "boolean"] }
+              "value": { "anyOf": [{ "type": "string" }, { "type": "number" }, { "type": "boolean" }] }
             }
           }
         }
