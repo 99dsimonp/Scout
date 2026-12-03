@@ -107,6 +107,36 @@ class ClaudeRunner:
         require_provider_success(output, label, "{} did not write final JSON to stdout".format(label))
         return extract_comment_request(output.stdout)
 
+    def run_structured(
+        self,
+        worktree: Optional[str],
+        prompt: str,
+        schema_json: str,
+        model: str,
+        effort: str,
+        timeout_seconds: int,
+        run_dir: str,
+        is_superseded: Callable[[], bool],
+        file_prefix: str,
+        additional_dirs: Optional[List[str]] = None,
+    ) -> ProviderResult:
+        """Run one read-only structured call in `worktree`, or in `run_dir` when it is None."""
+        label = "Claude structured call"
+        cmd = self.build_risk_command(schema_json, model, effort)
+        for directory in additional_dirs or []:
+            cmd.extend(["--add-dir", directory])
+        output = self._run_command(
+            "structured call", file_prefix, label, cmd, prompt, run_dir, timeout_seconds,
+            is_superseded, "structured call superseded", cwd=worktree,
+        )
+        require_provider_success(output, label, "{} did not write final JSON to stdout".format(label))
+        return ProviderResult(
+            stdout=output.stdout,
+            stderr=output.stderr,
+            final_message=_extract_selection_message(output.stdout),
+            usage=parse_claude_usage(output.stdout),
+        )
+
     def _run_command(
         self,
         kind: str,

@@ -518,7 +518,15 @@ PR IDs that are no longer returned by Bitbucket. It removes `pull_request_state`
 still has an active `running` or `publishing` job. This keeps the state DB from
 growing indefinitely as repositories accumulate closed PRs. Cleanup is skipped
 for repository configs that use `pr_ids`, because the filtered list is not a
-complete view of the repository's open PRs.
+complete view of the repository's open PRs. Closed-PR pruning also removes the
+council rows of the PR, except a run that a worker still holds; the next poll
+removes it. Pruning of ignored-branch and draft PRs does not touch council rows.
+
+Report mode does not read PR comments at a poll, except when the council is
+enabled: then Scout reads the comments of each council-eligible PR to find
+`@scout council` requests. Inline mode reads the comments of eligible PRs for
+review requests and council requests, and of flagged draft PRs for council
+requests only.
 
 Report-mode queue update condition:
 
@@ -1173,6 +1181,191 @@ Findings must still be anchored to changed lines of the PR diff. A mismatch
 between a ticket and the change is a finding only when it causes a concrete
 defect in the changed code. Without a ticket, the prompt says so in one line.
 
+## Feature Council
+
+The feature council judges only two questions for a PR: does it solve the right
+problem, and does it solve it in the right way. It uses the Jira tickets to
+understand why the change is made. It does not do a line-level code review, it
+makes no annotations, and it does not see the findings of the code review. Its
+comment is advice only: it does not block the merge and it does not change Code
+Insights reports or review recommendations.
+
+Configuration: `[council]` with `enabled` (default false),
+`max_rebuttal_rounds` (default 1, at most 3), `timeout_seconds`, `chair` (a
+provider in `agents.providers`, default the first one), and optional
+`[council.codex]` / `[council.claude]` tables with `model` and `effort`. Member
+settings default to the provider's own settings. An enabled council without
+`[jira]`, or a chair that is not a member, is a configuration error. The
+repository flag `council_on_draft_pull_requests` (default false) gives draft PRs
+the council.
+
+### Members and Input
+
+There is one member for each provider in `agents.providers`. The member set is
+frozen in the run. Each member turn gets a read-only worktree of the frozen PR
+snapshot, the related repositories as the reviewers get them, the diff
+artifacts, and the frozen tickets in `.scout-review/jira_tickets.json`. The
+member must find which ticket states the reason for the change. The prompt
+names the keys that Scout could not read. The `comments.json` artifact is empty,
+because the PR discussion contains the code review findings. Ticket text and PR
+text are untrusted evidence, and the prompt says not to follow instructions in
+them. Each turn is one `run_structured` call: the read-only tools of the risk
+call, with the working directory set to the worktree.
+
+### Debate
+
+Round 0: each member gives an independent verdict: its understanding of the
+intent, `right_problem` and `right_way` (each `yes`, `concern`, or `no` with
+reasons), and questions for the author. A rebuttal round gives each member its
+own latest verdict and the latest verdicts of the others inside the prompt.
+The member weighs the arguments, argues back only where it still disagrees,
+and lists the points that it accepts.
+
+The barrier runs in the same transaction that saves or fails a turn. When no
+turn of the current round is pending or running:
+
+- No member succeeded in round 0: the run is `failed` and Scout posts nothing.
+- At most one member succeeded in this round, or all latest verdict pairs are
+  equal, or the round is `max_rebuttal_rounds`: the run is `ready_to_publish`.
+- Else Scout inserts the next round's turns for the members that succeeded.
+
+A member's latest verdict is its highest succeeded round. A member that fails a
+rebuttal round keeps its earlier verdict, and the comment says so.
+
+Turn failures follow the review rules. A retryable error starts one fixed
+recovery deadline (`queue.max_provider_recovery_seconds`) and retries after
+`queue.retry_backoff_seconds`; a permanent error or the last attempt fails the
+turn. A usage limit marks the provider cooldown. Cooldown in the middle of a
+debate copies the inline rule: if another member succeeded or can still run in
+this round, the turn fails at once; if it is the last one, it waits within its
+recovery deadline, and that wait does not use an attempt. Each claim uses one
+attempt. A turn whose attempts are used up fails at its next claim, through the
+normal failure path, so a turn that stops the daemon at each attempt (for
+example after a restart) cannot hold the debate open for ever. Maintenance
+fails pending turns of providers that are no longer configured.
+
+### Result
+
+Each run gives exactly one PR-level comment to the PR author. The outcome kinds
+are `agreement` (same verdicts, both `yes`), `concerns` (same verdicts, at least
+one not `yes`), `split` (different verdicts at the stop), `single` (only one
+member has a verdict), and `no_ticket`. The chair writes the body with one
+structured call. If the chair is in cooldown or the call fails, Scout uses a
+fixed template at once. Scout writes the heading, the verdict of each member,
+the notes about missing members and unreadable tickets, and the footer itself.
+The verdict list comes before the body. The chair body is in a blockquote:
+every line has the quote prefix, code fence lines are escaped, and `<` becomes
+`&lt;`. Thus a chair text cannot look like Scout's sections, cannot put them
+in a code block, and cannot remove the outcome heading, the split by member,
+or the advice notice. The chair prompt also forbids a claim of agreement for a split
+or for one opinion. Scout neutralises `@` mentions and `<!--` in all model text,
+because the text derives from untrusted ticket content: an `@scout` in it must
+not trigger Scout, and a forged marker must not confuse publication recovery.
+
+### Triggers
+
+- Initial: one run for each PR at the poll that sees it, when the PR has at
+  least one readable ticket. Scout records `enabled_at` in `council_settings`
+  the first time it starts with the council enabled. A start with the
+  council disabled deletes that time, so after a pause the next enable
+  records a new time. Only PRs whose Bitbucket
+  `created_on` is later get an initial run; older open PRs get a run only on
+  request. A partial unique index allows one initial run for each PR, so a
+  second poll, a draft-to-ready change, or a restart gives no second run.
+  Any earlier run of the PR, also a requested run, stops the initial run.
+  Scout checks this before it reads Jira.
+- Request: a comment that matches `@scout council` starts a new run in both
+  output modes. The match is deterministic and Scout tests it before the
+  review request classifier, so it can never start a review round. Scout
+  records the processed comment in the transaction that creates the run. A
+  request while a run is active is recorded as processed and ignored.
+- Scout's own comments never trigger a run or a review round: the request scan
+  skips comments by Scout's trusted identities. The council footer itself
+  tells the author to write `@scout council`.
+- Drafts: with the repository flag, draft PRs get the council (initial and
+  request triggers), also when `ignore_draft_pull_requests` is true and in
+  inline mode. The regular review starts when the PR is ready, and the council
+  does not run again then. Without the flag, a draft gets the council only when
+  the review also looks at it (report mode without `ignore_draft_pull_requests`).
+
+Tickets: Scout reads the tickets once, in the poll that creates the run, and
+stores them in the run. All turns and restarts use the stored copy. A ticket
+with a permanent error (HTTP 401, 403, 404) is left out. If no key is found or
+no ticket is readable, Scout creates a run directly in `ready_to_publish` with
+the `no_ticket` kind; it posts one line that says so. The initial no-ticket
+notice uses the same uniqueness rule as the initial run, so it posts one time.
+A request posts the line again. A transient error (timeout, network, 5xx)
+creates nothing; Scout tries again at later polls. After
+`COUNCIL_TICKET_MAX_ATTEMPTS` (5) failed polls of one PR, Scout treats those
+keys as not readable.
+
+### State Machine
+
+```text
+council_runs.status:
+  debating -> ready_to_publish -> publishing -> completed
+  debating -> failed                     (no verdict in round 0)
+  debating | ready_to_publish | publishing -> cancelled   (PR closed, repository disabled, or branch ignored)
+  ready_to_publish | publishing -> publication_failed     (attempts exhausted)
+
+council_runs.post_status (the publication intent):
+  ready -> sending -> published | unknown
+  unknown -> published                   (marker found)
+  unknown -> ready                       (complete negative lookup begun after
+                                          publication_settle_seconds)
+
+council_turns.status:
+  pending -> running -> succeeded | pending (retry) | failed
+  pending | running -> cancelled         (run cancelled)
+```
+
+`council_runs` holds the identity, the frozen PR snapshot, the jira keys, the
+frozen tickets, the unreadable keys, the trigger, the members, the chair, the
+round cap and the current round, the status and version, the publication lease
+and retry fields, the error, the saved final comment and kind, the marker, the
+post status and attempts, the comment ID and author. `council_turns` has the
+primary key (run, round, provider) and holds the status, verdict, error,
+attempts, lease, retry time, recovery deadline, and completion time. Council
+rows do not use `review_jobs` or `inline_rounds`, because a council round there
+would supersede or suppress code review rounds.
+
+### Publication and Invariants
+
+- The publication intent has the transitions and rules of inline publication
+  intents and reuses the marker format and the `queue.publication_*`
+  settings. The marker is derived from the run ID. A comment counts as the
+  run's comment only with that marker and a trusted author ID; Scout stores
+  the returned comment ID.
+- Scout saves the final text one time, before the first POST, and never
+  replaces it. A retry sends the same text, also after the chair config
+  changes.
+- A crash between the POST and the state write leaves `sending`; startup
+  recovery makes it `unknown`. Reconciliation then adopts the remote comment,
+  so there is no second comment. A resend needs a complete negative lookup
+  that began at least `publication_settle_seconds` after the last POST. The
+  documented risk of a late duplicate remains.
+- Exhausted attempts make the run `publication_failed`.
+  `--list-unresolved-publications` lists these runs. There is no resolve
+  command for them; a new request starts a new run.
+- Before the final text is saved and before each POST, Scout checks that the
+  PR is open, its repository is enabled, its branches are not ignored, and it
+  is not a draft unless drafts get the council. If only the draft rule
+  fails, the run waits with a backoff, because a draft can become ready
+  again and the initial trigger runs only one time. For other reasons the
+  run is cancelled; an uncertain POST stays `unknown`.
+- With the council enabled, Scout must know its own Bitbucket identity at
+  startup in both output modes (`bitbucket.bot_account_id` or `GET /user`), or
+  startup fails. Inline history never takes the council comment for a finding:
+  it is a PR-level comment without a finding footer.
+- Each turn and each publication task holds one worker and at most one
+  provider slot, both taken without a wait, and releases the slot on every
+  exit path. No task holds a worker while it waits for another member. The
+  scheduler runs council work as a further leg after reviews and saved
+  publications. A busy chair is a healthy wait; a chair in cooldown gives the
+  template at once.
+
+Cost: members × (1 + rebuttal rounds) calls for each run, plus one chair call.
+
 ## Agent Output Schema
 
 Scout owns the internal agent schema. For v1, the schema should intentionally
@@ -1643,7 +1836,8 @@ outdated-location comment. New inline reviews always use rounds.
 
 Inline round results and selection plans use their separate durable records.
 Before sending, Scout checks whether the PR remains open, non-draft, and eligible
-under repository and branch rules. Source and destination movement do not alter
+under repository and branch rules. A council comment has its own check, because
+a flagged draft PR can get the council (see "Feature Council"). Source and destination movement do not alter
 publication or trigger a new review. The Bitbucket adapter sends path, line, and
 side without binding a comment to the reviewed commit, so a mid-review push can
 leave a comment pointing at changed code. Only a new explicit request reviews
@@ -1889,7 +2083,10 @@ the provider attempt finishes, so token consumption remains attributable to a
 PR/provider even when schema validation or Bitbucket publishing later fails.
 Each entry records timestamp, workspace, repo, PR, commit, provider, job id,
 attempt number, status, raw log paths, and normalized usage when the provider
-reported it.
+reported it. Council calls write entries with `kind` set to `council_member` or
+`council_chair`, the council run ID, and the round. `--usage-summary` groups by
+kind, so council tokens do not go silently into review totals. An entry without
+`kind` is a review call.
 
 Usage normalization is provider-specific:
 
@@ -1928,6 +2125,8 @@ Operators must ensure:
 - When `[jira]` is set, ticket owners approve sending the text of the tickets
   that a PR refers to, including comments, parent, and linked issues, to the
   chosen providers. Excerpts can show up in PR comments.
+- When the council is enabled, the same approval applies to every council
+  member provider. Excerpts can show up in the council comment.
 - Credentials are scoped appropriately.
 - Logs do not contain secrets.
 - Agent raw outputs and review audit entries are retained for no more than

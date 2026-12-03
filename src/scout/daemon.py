@@ -16,9 +16,10 @@ from typing import Callable, Dict, List, Optional, Tuple
 from .bitbucket import BitbucketClient, BitbucketCredentials, BitbucketError
 from .claude import ClaudeRunner
 from .codex import CodexRunner
-from .comment_request import CommentRequestValidationError, has_scout_mention
+from .comment_request import CommentRequestValidationError, has_scout_mention, is_council_request
 from .config import AppConfig, ConfigError, CredentialStore, RepositoryConfig, parse_config_bytes
 from .gitops import GitError, GitManager
+from .inline_publisher import author_ids, discover_identity
 from .jira import (
     FETCH_BUDGET_SECONDS,
     JiraClient,
@@ -57,6 +58,8 @@ LOG = logging.getLogger(__name__)
 _REVIEW_LOG_LOCK = threading.Lock()
 _NO_FINDINGS_INLINE_COMMENT_ID = "__scout_no_findings__"
 _RISK_CAPACITY_POLL_SECONDS = 1.0
+# Transient Jira failures before Scout treats the tickets of a PR as not readable.
+COUNCIL_TICKET_MAX_ATTEMPTS = 5
 
 
 class ScoutDaemon:
@@ -140,9 +143,33 @@ class ScoutDaemon:
         recovered = self.state.recover_abandoned_jobs()
         if recovered:
             LOG.info("recovered abandoned active review jobs count=%s", recovered)
-        if getattr(getattr(self.config, "review", None), "output_mode", "reports") == "inline_comments":
-            self._inline_dispatch().publisher.initialize_identity()
+        self._initialize_identity()
+        self._record_council_start()
         self.cleanup_old_artifacts()
+
+    def _record_council_start(self) -> None:
+        if self._council_enabled():
+            LOG.info("council enabled since %s", self._council_enabled_at())
+        else:
+            # The next enable records a new time, so PRs opened during a pause get no initial run.
+            self.state.council.clear_enabled_at()
+
+    def _initialize_identity(self) -> None:
+        identity = None
+        if getattr(getattr(self.config, "review", None), "output_mode", "reports") == "inline_comments":
+            publisher = self._inline_dispatch().publisher
+            publisher.initialize_identity()
+            identity = publisher.identity
+        elif self._council_enabled():
+            identity, discovered = discover_identity(self.bitbucket, self.config.bitbucket.bot_account_id)
+            if identity:
+                self.current_bot_identities = discovered | {identity}
+                for item in self.current_bot_identities:
+                    self.state.inline.remember_identity(item, "discovered" if item in discovered else "configured")
+                self.trusted_bot_identities = set(self.state.inline.verified_identities())
+        if self._council_enabled() and not identity:
+            raise ConfigError("the council needs Scout's own Bitbucket identity: set bitbucket.bot_account_id "
+                              "or use credentials that can read GET /user")
 
     def validate_startup(self) -> None:
         for repo in self.config.bitbucket.repositories:
@@ -349,6 +376,8 @@ class ScoutDaemon:
                     )
                 prs = [pr for pr in prs if pr.pr_id not in ignored_set]
             output_mode = getattr(self.config.review, "output_mode", "reports")
+            # Drafts can get the council although the review ignores them.
+            council_prs = [pr for pr in prs if self._council_enabled() and self._council_pr_eligible(pr)]
             if output_mode == "inline_comments" or getattr(repo, "ignore_draft_pull_requests", False):
                 ignored_draft_pr_ids = [pr.pr_id for pr in prs if pr.is_draft]
                 if ignored_draft_pr_ids:
@@ -375,6 +404,7 @@ class ScoutDaemon:
             if repo.pr_ids:
                 wanted = set(repo.pr_ids)
                 prs = [pr for pr in prs if pr.pr_id in wanted]
+                council_prs = [pr for pr in council_prs if pr.pr_id in wanted]
             else:
                 if output_mode == "inline_comments":
                     all_open_pr_ids = self._inline_dispatch().close_missing_prs(
@@ -391,6 +421,13 @@ class ScoutDaemon:
                         self.config.bitbucket.workspace,
                         repo.slug,
                         pruned,
+                    )
+            review_scan = {pr.pr_id for pr in prs} if output_mode == "inline_comments" else set()
+            for pr in council_prs:
+                self._queue_council_initial(pr)
+                if pr.pr_id not in review_scan:
+                    self._process_review_request_comments(
+                        pr, self.config.review.policy_version, "v1", output_mode, council_only=True,
                     )
             for pr in prs:
                 policy_version = self.config.review.policy_version
@@ -442,6 +479,7 @@ class ScoutDaemon:
         policy_version: str,
         schema_version: str,
         output_mode: str,
+        council_only: bool = False,
     ) -> None:
         try:
             comments = self.bitbucket.list_pull_request_comments(pr.repo_slug, pr.pr_id)
@@ -455,8 +493,12 @@ class ScoutDaemon:
             )
             return
 
+        own_identities = self._own_identities()
         for comment in comments:
             if comment.get("deleted") is True:
+                continue
+            # Scout's own comments can quote a mention; they never request work.
+            if author_ids(comment) & own_identities:
                 continue
             comment_id = str(comment.get("id") or "")
             updated_on = str(comment.get("updated_on") or "")
@@ -471,6 +513,13 @@ class ScoutDaemon:
                 updated_on,
             )
             if processed is not None:
+                continue
+            if self._council_enabled() and is_council_request(body):
+                if self._council_pr_eligible(pr):
+                    self._handle_council_request(pr, comment_id, updated_on)
+                continue
+            if council_only:
+                # The review scan handles these mentions when the PR is eligible for review.
                 continue
             try:
                 classification = self._classify_review_request_comment(pr, comment_id, updated_on, body)
@@ -520,6 +569,30 @@ class ScoutDaemon:
             except GitError as exc:
                 LOG.warning("cannot resolve requested inline snapshot repo=%s pr=%s error=%s", pr.repo_slug, pr.pr_id, exc)
 
+    def _own_identities(self) -> set:
+        """Every identity Scout has posted as, including identities of earlier credentials."""
+        if getattr(self.config.review, "output_mode", "reports") == "inline_comments":
+            return set(self._inline_dispatch().publisher.trusted_identities)
+        return set(getattr(self, "trusted_bot_identities", ()))
+
+    def _current_identities(self) -> set:
+        if getattr(self.config.review, "output_mode", "reports") == "inline_comments":
+            return set(self._inline_dispatch().publisher.current_identities)
+        return set(getattr(self, "current_bot_identities", ()))
+
+    def _council_pr_eligible(self, pr: PullRequest) -> bool:
+        repo = self.repository_configs.get(pr.repo_slug)
+        return (repo is not None and pr.state == "OPEN" and getattr(repo, "review_enabled", True)
+                and not self._is_ignored_source_branch(repo, pr.source_branch)
+                and not self._is_ignored_target_branch(repo, pr.destination_branch)
+                and (not pr.is_draft or self._council_on_draft(repo)))
+
+    def _council_on_draft(self, repo) -> bool:
+        if getattr(repo, "council_on_draft_pull_requests", False):
+            return True
+        return (getattr(self.config.review, "output_mode", "reports") == "reports"
+                and not getattr(repo, "ignore_draft_pull_requests", False))
+
     def _resolve_inline_snapshot(self, pr: PullRequest) -> PullRequest:
         mirror = self.git.ensure_mirror(pr.workspace, pr.repo_slug, self.clone_urls[pr.repo_slug])
         return self.git.resolve_review_snapshot(mirror, pr)
@@ -541,6 +614,70 @@ class ScoutDaemon:
             from .inline_dispatch import InlineDispatch
             self._inline_dispatcher = InlineDispatch(self)
         return self._inline_dispatcher
+
+    def _council_enabled_at(self) -> str:
+        if not hasattr(self, "_council_enabled_since"):
+            self._council_enabled_since = self.state.council.record_enabled_at()
+        return self._council_enabled_since
+
+    def _queue_council_initial(self, pr: PullRequest) -> None:
+        # Only PRs opened after the council was first enabled get a run without a request.
+        # Any earlier run of the PR, also a requested one, makes the initial run unnecessary.
+        if not _later(pr.created_on, self._council_enabled_at()) or self.state.council.has_run(pr):
+            return
+        self._create_council_run(pr, "initial")
+
+    def _handle_council_request(self, pr: PullRequest, comment_id: str, updated_on: str) -> None:
+        if self.state.council.has_active_run(pr):
+            self.state.mark_pull_request_comment_processed(pr.workspace, pr.repo_slug, pr.pr_id, comment_id, updated_on, False)
+            LOG.info("ignored council request while a run is active repo=%s pr=%s comment=%s",
+                     pr.repo_slug, pr.pr_id, comment_id)
+            return
+        self._create_council_run(pr, "request", request_comment=(comment_id, updated_on))
+
+    def _create_council_run(self, pr: PullRequest, trigger: str, request_comment=None) -> None:
+        loaded = self._council_tickets(pr)
+        if loaded is None:
+            return
+        tickets, unreadable = loaded
+        council = self.config.council
+        run = self.state.council.create_run(
+            pr, list(council.members), council.chair, council.max_rebuttal_rounds, trigger,
+            jira_keys=[ticket["key"] for ticket in tickets], tickets=tickets, omitted_keys=unreadable,
+            no_ticket=not tickets, request_comment=request_comment,
+        )
+        if run is not None:
+            LOG.info("created council run id=%s trigger=%s repo=%s pr=%s tickets=%s unreadable=%s",
+                     run["id"], trigger, pr.repo_slug, pr.pr_id, run["jira_keys"], unreadable)
+
+    def _council_tickets(self, pr: PullRequest) -> Optional[Tuple[List[Dict[str, object]], List[str]]]:
+        """Fetch the tickets that a run freezes. Return None to try again at a later poll."""
+        deadline = time.monotonic() + FETCH_BUDGET_SECONDS
+        tickets, unreadable, transient = [], [], []
+        for key in find_issue_keys(pr.source_branch, pr.title, pr.description):
+            try:
+                tickets.append(self.jira.fetch_ticket(key, deadline=deadline))
+            except JiraError as exc:
+                (unreadable if exc.permanent else transient).append(key)
+                LOG.info("council cannot load Jira ticket repo=%s pr=%s key=%s reason=%s",
+                         pr.repo_slug, pr.pr_id, key, exc)
+        if transient:
+            attempts = self.state.council.record_ticket_failure(pr)
+            if attempts < COUNCIL_TICKET_MAX_ATTEMPTS:
+                return None
+            LOG.warning("council treats Jira tickets as not readable after %s attempts repo=%s pr=%s keys=%s",
+                        attempts, pr.repo_slug, pr.pr_id, transient)
+            unreadable += transient
+        return tickets, unreadable
+
+    def _council_enabled(self) -> bool:
+        return bool(getattr(getattr(self.config, "council", None), "enabled", False))
+
+    def _council_dispatch(self):
+        if not hasattr(self, "_council_dispatcher"):
+            from .council_dispatch import CouncilDispatch
+            self._council_dispatcher = CouncilDispatch(self)
+        return self._council_dispatcher
 
     def _classify_review_request_comment(
         self,
@@ -1263,6 +1400,9 @@ class ScoutDaemon:
         inline = getattr(getattr(self.config, "review", None), "output_mode", "reports") == "inline_comments"
         if inline:
             self._inline_dispatch().maintain()
+        council = self._council_enabled()
+        if council:
+            self._council_dispatch().maintain()
         capacity = self.max_parallel_reviews - len(futures)
         while capacity > 0:
             dispatched = False
@@ -1277,6 +1417,8 @@ class ScoutDaemon:
                 if dispatched:
                     self._prefer_publication = not publication
                     break
+            if not dispatched and council:
+                dispatched = self._council_dispatch().schedule(pool, futures)
             if not dispatched:
                 return
             capacity -= 1
@@ -1589,6 +1731,13 @@ def _risk_cache_key(job: ReviewJob, source_commit: str) -> tuple:
         job.schema_version,
         job.description or "",
     )
+
+
+def _later(value: Optional[str], reference: str) -> bool:
+    try:
+        return datetime.fromisoformat(str(value).replace("Z", "+00:00")) > datetime.fromisoformat(reference)
+    except (TypeError, ValueError):
+        return False
 
 
 def _without_repositories(config: AppConfig) -> AppConfig:

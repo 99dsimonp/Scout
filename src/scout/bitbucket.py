@@ -59,6 +59,7 @@ class BitbucketClient:
                 "values.source.branch.name",
                 "values.source.commit.hash",
                 "values.draft",
+                "values.created_on",
                 "values.destination.branch.name",
                 "values.destination.commit.hash",
                 "next",
@@ -312,6 +313,7 @@ class BitbucketClient:
             destination_commit_hash=destination_commit,
             is_draft=(item.get("draft") is True),
             state=item.get("state") or "OPEN",
+            created_on=item.get("created_on") if isinstance(item.get("created_on"), str) else None,
         )
 
     def _request_json(self, method: str, url: str, body: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:

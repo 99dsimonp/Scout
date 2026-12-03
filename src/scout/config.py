@@ -34,6 +34,7 @@ class RepositoryConfig:
     related_repositories: List[str]
     review_enabled: bool
     context_ref: Optional[str]
+    council_on_draft_pull_requests: bool = False
 
 
 @dataclass(frozen=True)
@@ -208,6 +209,21 @@ class JiraConfig:
 
 
 @dataclass(frozen=True)
+class CouncilMemberConfig:
+    model: str
+    effort: str
+
+
+@dataclass(frozen=True)
+class CouncilConfig:
+    enabled: bool = False
+    max_rebuttal_rounds: int = 1
+    timeout_seconds: int = 1800
+    chair: str = ""
+    members: Dict[str, CouncilMemberConfig] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
 class AppConfig:
     service: ServiceConfig
     bitbucket: BitbucketConfig
@@ -218,6 +234,7 @@ class AppConfig:
     reports: ReportsConfig
     comments: CommentsConfig
     jira: Optional[JiraConfig] = None
+    council: CouncilConfig = field(default_factory=CouncilConfig)
 
 
 def load_config(path: str) -> AppConfig:
@@ -270,6 +287,10 @@ def parse_config(raw: Dict[str, Any]) -> AppConfig:
             context_ref=_optional_str(
                 repo.get("context_ref"),
                 "bitbucket.repositories.context_ref",
+            ),
+            council_on_draft_pull_requests=_bool_value(
+                repo.get("council_on_draft_pull_requests", False),
+                "bitbucket.repositories.council_on_draft_pull_requests",
             ),
         )
         for repo in bitbucket.get("repositories", [])
@@ -407,6 +428,8 @@ def parse_config(raw: Dict[str, Any]) -> AppConfig:
             )
     report_ids, report_titles = _parse_report_overrides(reports, selected_providers)
     comment_severities = [] if output_mode == "inline_comments" else _comment_severity_list(comments)
+    jira_config = _parse_jira_config(raw.get("jira"))
+    council_config = _parse_council_config(raw.get("council"), selected_providers, codex, claude, jira_config)
 
     return AppConfig(
         service=ServiceConfig(
@@ -524,7 +547,8 @@ def parse_config(raw: Dict[str, Any]) -> AppConfig:
             critical_enabled=bool(comments.get("critical_enabled", True)),
             severities=comment_severities,
         ),
-        jira=_parse_jira_config(raw.get("jira")),
+        jira=jira_config,
+        council=council_config,
     )
 
 
@@ -791,6 +815,59 @@ def _parse_jira_config(section: Any) -> Optional[JiraConfig]:
             section.get("oauth_client_secret_credential", "jira_oauth_client_secret"),
             "jira.oauth_client_secret_credential",
         ),
+    )
+
+
+MAX_COUNCIL_REBUTTAL_ROUNDS = 3
+
+
+def _parse_council_config(
+    section: Any,
+    providers: List[str],
+    codex: Dict[str, Any],
+    claude: Dict[str, Any],
+    jira: Optional[JiraConfig],
+) -> CouncilConfig:
+    if section is None:
+        return CouncilConfig()
+    if not isinstance(section, dict):
+        raise ConfigError("council must be a table")
+    enabled = _bool_value(section.get("enabled", False), "council.enabled")
+    rounds = _non_negative_int(section.get("max_rebuttal_rounds", 1), "council.max_rebuttal_rounds")
+    if rounds > MAX_COUNCIL_REBUTTAL_ROUNDS:
+        raise ConfigError("council.max_rebuttal_rounds must be {} or less".format(MAX_COUNCIL_REBUTTAL_ROUNDS))
+    chair = str(section.get("chair", providers[0]))
+    if chair not in providers:
+        raise ConfigError("council.chair must be a provider in agents.providers")
+    for provider in SUPPORTED_PROVIDERS:
+        if provider in section and provider not in providers:
+            raise ConfigError("council.{} is set, but {} is not in agents.providers".format(provider, provider))
+    agent_sections = {"codex": codex, "claude": claude}
+    members = {}
+    for provider in providers:
+        member = section.get(provider, {})
+        if not isinstance(member, dict):
+            raise ConfigError("council.{} must be a table".format(provider))
+        agent = agent_sections[provider]
+        if provider == "codex":
+            default_model, default_effort = str(agent.get("model", "gpt-6.1-sol")), str(agent.get("reasoning_effort", "medium"))
+        else:
+            default_model, default_effort = str(agent.get("model", "claude-opus-5-5")), str(agent.get("effort", "medium"))
+        model = str(member.get("model", default_model))
+        effort = str(member.get("effort", default_effort))
+        if provider == "codex" and effort not in {"low", "medium", "high", "xhigh"}:
+            raise ConfigError("council.codex.effort must be low, medium, high, or xhigh")
+        if provider == "claude" and effort and effort not in {"low", "medium", "high", "xhigh", "max"}:
+            raise ConfigError("council.claude.effort must be empty or one of low, medium, high, xhigh, or max")
+        members[provider] = CouncilMemberConfig(model=model, effort=effort)
+    if enabled and jira is None:
+        raise ConfigError("council.enabled requires the [jira] section")
+    return CouncilConfig(
+        enabled=enabled,
+        max_rebuttal_rounds=rounds,
+        timeout_seconds=_positive_int(section.get("timeout_seconds", 1800), "council.timeout_seconds"),
+        chair=chair,
+        members=members,
     )
 
 

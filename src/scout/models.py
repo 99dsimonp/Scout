@@ -20,6 +20,7 @@ class PullRequest:
     merge_base_hash: Optional[str] = None
     is_draft: bool = False
     state: str = "OPEN"
+    created_on: Optional[str] = None
 
 
 def review_key(

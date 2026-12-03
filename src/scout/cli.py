@@ -87,7 +87,9 @@ def main(argv=None) -> int:
         state = StateStore(config.service.state_db)
         state.initialize()
         if args.list_unresolved_publications:
-            print(json.dumps(state.inline.list_unresolved_publications(), indent=2, sort_keys=True))
+            unresolved = state.inline.list_unresolved_publications()
+            unresolved["council_runs"] = state.council.list_publication_failed()
+            print(json.dumps(unresolved, indent=2, sort_keys=True))
             return 0
         if args.resolve_publication:
             changed = state.inline.resolve_publication(args.resolve_publication, args.expected_version, args.outcome, comment_id=args.comment_id)
@@ -171,6 +173,7 @@ def _print_usage_summary(state_dir: str, repo=None, pr=None) -> None:
         "repo",
         "pr",
         "provider",
+        "kind",
         "runs",
         "total_tokens",
         "input",
@@ -180,16 +183,17 @@ def _print_usage_summary(state_dir: str, repo=None, pr=None) -> None:
         "cost_usd",
     )
     print(
-        "{:<18} {:>7} {:<8} {:>4} {:>14} {:>10} {:>10} {:>13} {:>12} {:>10}".format(
+        "{:<18} {:>7} {:<8} {:<14} {:>4} {:>14} {:>10} {:>10} {:>13} {:>12} {:>10}".format(
             *header
         )
     )
     for row in rows:
         print(
-            "{:<18} {:>7} {:<8} {:>4} {:>14} {:>10} {:>10} {:>13} {:>12} {:>10.4f}".format(
+            "{:<18} {:>7} {:<8} {:<14} {:>4} {:>14} {:>10} {:>10} {:>13} {:>12} {:>10.4f}".format(
                 str(row["repo"]),
                 str(row["pr"]),
                 str(row["provider"]),
+                str(row["kind"]),
                 row["runs"],
                 row["total_tokens"],
                 row["input_tokens"],

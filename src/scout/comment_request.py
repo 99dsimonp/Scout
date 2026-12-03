@@ -29,8 +29,16 @@ COMMENT_REQUEST_SCHEMA = {
 SCOUT_MENTION_RE = re.compile(r"(?<![A-Za-z0-9_@.-])@scout(?![A-Za-z0-9_-])", re.IGNORECASE)
 
 
+SCOUT_COUNCIL_RE = re.compile(r"(?<![A-Za-z0-9_@.-])@scout\s+council(?![A-Za-z0-9_-])", re.IGNORECASE)
+
+
 def has_scout_mention(text: str) -> bool:
     return SCOUT_MENTION_RE.search(text or "") is not None
+
+
+def is_council_request(text: str) -> bool:
+    """A deterministic match, so a council request can never start a review round."""
+    return SCOUT_COUNCIL_RE.search(text or "") is not None
 
 
 def comment_request_schema_json() -> str:

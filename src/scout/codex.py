@@ -147,6 +147,42 @@ class CodexRunner:
         require_provider_success(output, label, "{} did not write a final message".format(label), diagnostics)
         return extract_comment_request(output.final_message)
 
+    def run_structured(
+        self,
+        worktree: Optional[str],
+        prompt: str,
+        schema_json: str,
+        model: str,
+        effort: str,
+        timeout_seconds: int,
+        run_dir: str,
+        is_superseded: Callable[[], bool],
+        file_prefix: str,
+        additional_dirs: Optional[List[str]] = None,
+    ) -> ProviderResult:
+        """Run one read-only structured call in `worktree`, or in `run_dir` when it is None."""
+        label = "Codex structured call"
+        run_dir = str(Path(run_dir).resolve())
+        Path(run_dir).mkdir(parents=True, exist_ok=True)
+        output_file = Path(run_dir) / "{}-final-message.json".format(file_prefix)
+        schema_file = Path(run_dir) / "{}.schema.json".format(file_prefix)
+        schema_file.write_text(schema_json, encoding="utf-8")
+        cmd = self.build_risk_command(worktree or run_dir, str(schema_file), str(output_file), model, effort)
+        for directory in additional_dirs or []:
+            cmd.extend(["--add-dir", directory])
+        output, diagnostics = self._run_command(
+            "structured call", file_prefix, label, cmd, prompt, run_dir, output_file,
+            timeout_seconds, is_superseded, "structured call superseded",
+        )
+        require_provider_success(output, label, "{} did not write a final message".format(label), diagnostics)
+        return ProviderResult(
+            stdout=output.stdout,
+            stderr=output.stderr,
+            final_message=output.final_message,
+            diagnostics=diagnostics,
+            usage=parse_codex_usage(output.stdout, output.stderr, output.final_message),
+        )
+
     def _run_command(
         self,
         kind: str,
