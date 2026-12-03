@@ -107,6 +107,18 @@ class UsageTests(unittest.TestCase):
             self.assertEqual(rows[0]["latest_commit"], "b")
             self.assertEqual(rows[1]["pr"], 2)
 
+    def test_council_usage_is_not_merged_into_review_totals(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "provider-usage.jsonl"
+            records = [
+                {"workspace": "ws", "repo": "r", "pr": 1, "provider": "codex", "usage": {"total_tokens": 100}},
+                {"workspace": "ws", "repo": "r", "pr": 1, "provider": "codex", "kind": "council_member",
+                 "usage": {"total_tokens": 30}},
+            ]
+            path.write_text("\n".join(json.dumps(item) for item in records) + "\n", encoding="utf-8")
+            rows = {row["kind"]: row["total_tokens"] for row in summarize_usage_log(path)}
+            self.assertEqual(rows, {"review": 100, "council_member": 30})
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -158,6 +158,7 @@ def _print_usage_summary(state_dir: str, repo=None, pr=None) -> None:
         "repo",
         "pr",
         "provider",
+        "kind",
         "runs",
         "total_tokens",
         "input",
@@ -167,16 +168,17 @@ def _print_usage_summary(state_dir: str, repo=None, pr=None) -> None:
         "cost_usd",
     )
     print(
-        "{:<18} {:>7} {:<8} {:>4} {:>14} {:>10} {:>10} {:>13} {:>12} {:>10}".format(
+        "{:<18} {:>7} {:<8} {:<14} {:>4} {:>14} {:>10} {:>10} {:>13} {:>12} {:>10}".format(
             *header
         )
     )
     for row in rows:
         print(
-            "{:<18} {:>7} {:<8} {:>4} {:>14} {:>10} {:>10} {:>13} {:>12} {:>10.4f}".format(
+            "{:<18} {:>7} {:<8} {:<14} {:>4} {:>14} {:>10} {:>10} {:>13} {:>12} {:>10.4f}".format(
                 str(row["repo"]),
                 str(row["pr"]),
                 str(row["provider"]),
+                str(row["kind"]),
                 row["runs"],
                 row["total_tokens"],
                 row["input_tokens"],

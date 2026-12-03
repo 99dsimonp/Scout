@@ -120,7 +120,9 @@ def summarize_usage_log(
         usage = entry.get("usage")
         if not isinstance(usage, dict):
             continue
-        key = (entry.get("workspace"), entry.get("repo"), entry.get("pr"), entry.get("provider"))
+        # Records without a kind predate the council and are review calls.
+        kind = entry.get("kind") or "review"
+        key = (entry.get("workspace"), entry.get("repo"), entry.get("pr"), entry.get("provider"), kind)
         row = aggregates.setdefault(
             key,
             {
@@ -128,6 +130,7 @@ def summarize_usage_log(
                 "repo": entry.get("repo"),
                 "pr": entry.get("pr"),
                 "provider": entry.get("provider"),
+                "kind": kind,
                 "runs": 0,
                 "total_tokens": 0,
                 "input_tokens": 0,

@@ -437,6 +437,15 @@ class ScoutDaemon:
             self._inline_dispatcher = InlineDispatch(self)
         return self._inline_dispatcher
 
+    def _council_enabled(self) -> bool:
+        return bool(getattr(getattr(self.config, "council", None), "enabled", False))
+
+    def _council_dispatch(self):
+        if not hasattr(self, "_council_dispatcher"):
+            from .council_dispatch import CouncilDispatch
+            self._council_dispatcher = CouncilDispatch(self)
+        return self._council_dispatcher
+
     def _classify_review_request_comment(
         self,
         pr: PullRequest,
@@ -1140,6 +1149,9 @@ class ScoutDaemon:
         inline = getattr(getattr(self.config, "review", None), "output_mode", "reports") == "inline_comments"
         if inline:
             self._inline_dispatch().maintain()
+        council = self._council_enabled()
+        if council:
+            self._council_dispatch().maintain()
         capacity = self.max_parallel_reviews - len(futures)
         while capacity > 0:
             dispatched = False
@@ -1154,6 +1166,8 @@ class ScoutDaemon:
                 if dispatched:
                     self._prefer_publication = not publication
                     break
+            if not dispatched and council:
+                dispatched = self._council_dispatch().schedule(pool, futures)
             if not dispatched:
                 return
             capacity -= 1
