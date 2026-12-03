@@ -203,6 +203,9 @@ class JiraConfig:
     api_base_url: str
     email_credential: str
     api_token_credential: str
+    auth: str
+    oauth_client_id_credential: str
+    oauth_client_secret_credential: str
 
 
 @dataclass(frozen=True)
@@ -778,6 +781,14 @@ def _parse_jira_config(section: Any) -> Optional[JiraConfig]:
         allow_path=False,
         error="jira.base_url must be an https site URL without a path, for example https://example.atlassian.net",
     )
+    auth = section.get("auth", "basic")
+    if auth not in ("basic", "oauth_client_credentials"):
+        raise ConfigError("jira.auth must be basic or oauth_client_credentials")
+    if auth == "oauth_client_credentials" and "api_base_url" not in section:
+        raise ConfigError(
+            "jira.api_base_url is required when jira.auth = oauth_client_credentials, "
+            "for example https://api.atlassian.com/ex/jira/<cloud-id>"
+        )
     api_base_url = base_url
     if "api_base_url" in section:
         api_base_url = _jira_url(
@@ -791,6 +802,14 @@ def _parse_jira_config(section: Any) -> Optional[JiraConfig]:
         email_credential=_credential_name(section.get("email_credential", "jira_email"), "jira.email_credential"),
         api_token_credential=_credential_name(
             section.get("api_token_credential", "jira_api_token"), "jira.api_token_credential"
+        ),
+        auth=auth,
+        oauth_client_id_credential=_credential_name(
+            section.get("oauth_client_id_credential", "jira_oauth_client_id"), "jira.oauth_client_id_credential"
+        ),
+        oauth_client_secret_credential=_credential_name(
+            section.get("oauth_client_secret_credential", "jira_oauth_client_secret"),
+            "jira.oauth_client_secret_credential",
         ),
     )
 

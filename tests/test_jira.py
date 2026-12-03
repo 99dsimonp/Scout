@@ -1,6 +1,7 @@
 import base64
 import json
 import socket
+import time
 import unittest
 from io import BytesIO
 from unittest.mock import patch
@@ -14,10 +15,12 @@ from scout.jira import (
     MAX_FIELD_BYTES,
     MAX_LINKED_ISSUES,
     MAX_TICKETS,
+    OAUTH_TOKEN_URL,
     TRUNCATION_MARKER,
     JiraClient,
     JiraCredentials,
     JiraError,
+    JiraOAuthCredentials,
     find_issue_keys,
     format_ticket_artifact,
 )
@@ -48,6 +51,41 @@ def _client():
         JiraCredentials("bot@example.com", "secret-token"),
         api_base_url=API_BASE_URL + "/",
     )
+
+
+class FakeAtlassian:
+    """Answers the OAuth token endpoint from `tokens` and Jira from `issues`."""
+
+    def __init__(self, tokens, issues):
+        self.tokens = list(tokens)
+        self.issues = issues
+        self.token_requests = []
+        self.jira_requests = []
+
+    def urlopen(self, request, timeout):
+        if request.full_url == OAUTH_TOKEN_URL:
+            self.token_requests.append((request, timeout))
+            token = self.tokens.pop(0)
+            if isinstance(token, Exception):
+                raise token
+            return FakeResponse(token)
+        self.jira_requests.append(request)
+        issue = self.issues.pop(0)
+        if isinstance(issue, Exception):
+            raise issue
+        return FakeResponse(issue)
+
+
+def _oauth_client():
+    return JiraClient(
+        "https://example.atlassian.net",
+        JiraOAuthCredentials("client-id", "client-secret"),
+        api_base_url=API_BASE_URL,
+    )
+
+
+def _token(access_token, expires_in=3600):
+    return {"access_token": access_token, "expires_in": expires_in, "token_type": "Bearer", "scope": "read:jira-work"}
 
 
 def _issue(key, **fields):
@@ -203,6 +241,81 @@ class FetchTicketTests(unittest.TestCase):
                 self.assertEqual(len(jira.requests), 1)
                 self.assertIs(raised.exception.permanent, permanent)
                 self.assertNotIn("secret-token", str(raised.exception))
+
+
+class OAuthTests(unittest.TestCase):
+    def test_token_request_shape_and_bearer_ticket_request_in_the_time_budget(self):
+        atlassian = FakeAtlassian([_token("access-1")], [_issue("ABC-1", summary="S")])
+        with patch("scout.jira.urlopen", side_effect=atlassian.urlopen):
+            ticket = _oauth_client().fetch_ticket("ABC-1", deadline=time.monotonic() + 3)
+
+        self.assertEqual(ticket["url"], "https://example.atlassian.net/browse/ABC-1")
+        (token_request, token_timeout), = atlassian.token_requests
+        self.assertEqual(token_request.get_method(), "POST")
+        self.assertEqual(token_request.get_header("Content-type"), "application/x-www-form-urlencoded")
+        self.assertIsNone(token_request.get_header("Authorization"))
+        self.assertEqual(
+            parse_qs(token_request.data.decode("utf-8")),
+            {"grant_type": ["client_credentials"], "client_id": ["client-id"], "client_secret": ["client-secret"]},
+        )
+        self.assertLessEqual(token_timeout, 3)
+        jira_request, = atlassian.jira_requests
+        self.assertTrue(jira_request.full_url.startswith(API_BASE_URL + "/rest/api/2/issue/ABC-1?"))
+        self.assertEqual(jira_request.get_header("Authorization"), "Bearer access-1")
+
+    def test_token_is_reused_and_renewed_before_it_expires(self):
+        atlassian = FakeAtlassian(
+            [_token("access-1", expires_in=600), _token("access-2")],
+            [_issue("ABC-1"), _issue("ABC-1"), _issue("ABC-1")],
+        )
+        client = _oauth_client()
+        with patch("scout.jira.urlopen", side_effect=atlassian.urlopen), \
+                patch("scout.jira.time.monotonic", return_value=1000.0) as monotonic:
+            client.get_issue("ABC-1", ["summary"])
+            monotonic.return_value = 1000.0 + 600 - 61
+            client.get_issue("ABC-1", ["summary"])
+            monotonic.return_value = 1000.0 + 600 - 59
+            client.get_issue("ABC-1", ["summary"])
+
+        self.assertEqual(len(atlassian.token_requests), 2)
+        self.assertEqual(
+            [request.get_header("Authorization") for request in atlassian.jira_requests],
+            ["Bearer access-1", "Bearer access-1", "Bearer access-2"],
+        )
+
+    def test_jira_401_drops_the_cached_token(self):
+        atlassian = FakeAtlassian(
+            [_token("access-1"), _token("access-2")],
+            [HTTPError("u", 401, "Unauthorized", {}, BytesIO(b"")), _issue("ABC-1")],
+        )
+        client = _oauth_client()
+        with patch("scout.jira.urlopen", side_effect=atlassian.urlopen):
+            with self.assertRaises(JiraError):
+                client.get_issue("ABC-1", ["summary"])
+            client.get_issue("ABC-1", ["summary"])
+
+        self.assertEqual(len(atlassian.token_requests), 2)
+        self.assertEqual(atlassian.jira_requests[-1].get_header("Authorization"), "Bearer access-2")
+
+    def test_token_failure_says_if_it_is_permanent_without_secrets(self):
+        failures = {
+            "bad request": (HTTPError(OAUTH_TOKEN_URL, 400, "Bad Request", {}, BytesIO(b"")), True),
+            "unauthorized": (HTTPError(OAUTH_TOKEN_URL, 401, "Unauthorized", {}, BytesIO(b"")), True),
+            "denied": (HTTPError(OAUTH_TOKEN_URL, 403, "Forbidden", {}, BytesIO(b"")), True),
+            "rate limited": (HTTPError(OAUTH_TOKEN_URL, 429, "Too Many Requests", {}, BytesIO(b"")), False),
+            "server error": (HTTPError(OAUTH_TOKEN_URL, 503, "Unavailable", {}, BytesIO(b"")), False),
+            "unreachable": (OSError("connection refused"), False),
+            "no access token": ({"token_type": "Bearer", "client_secret": "client-secret"}, False),
+        }
+        for name, (failure, permanent) in failures.items():
+            with self.subTest(name=name):
+                atlassian = FakeAtlassian([failure], [])
+                with patch("scout.jira.urlopen", side_effect=atlassian.urlopen):
+                    with self.assertRaises(JiraError) as raised:
+                        _oauth_client().fetch_ticket("ABC-1")
+                self.assertEqual(atlassian.jira_requests, [])
+                self.assertIs(raised.exception.permanent, permanent)
+                self.assertNotIn("client-secret", str(raised.exception))
 
 
 if __name__ == "__main__":

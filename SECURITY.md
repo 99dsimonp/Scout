@@ -37,7 +37,7 @@ patched release and a coordinated disclosure window with the reporter.
 In scope &mdash; please report:
 
 - Credential leakage: Bitbucket username, API key, SSH key, Jira API token,
-  or provider API keys ending up in logs, error messages, the SQLite state DB, the
+  Jira OAuth client secret or access token, or provider API keys ending up in logs, error messages, the SQLite state DB, the
   `review-log.jsonl`, the `provider-usage.jsonl`, or any file under
   `state_dir/runs/`.
 - Privilege escalation from the `scout` system user.
@@ -141,7 +141,8 @@ contain.
 Only configure Jira when every contributor or viewer who can read the review
 output may see the tickets that the Jira account can read. Use a Jira account
 with read access to only the projects that you approve for this audience. For a
-service account, give the scoped API token only the `read:jira-work` scope.
+service account, give the scoped API token or the OAuth client credentials
+only the `read:jira-work` scope.
 
 If you operate Scout, the following reduce blast radius and should be in place
 before exposing the daemon to live PR traffic:

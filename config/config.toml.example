@@ -63,8 +63,7 @@ clone_url = "git@bitbucket.org:my-workspace/repo-b.git"
 # contact Jira. Scout finds Jira keys (for example ABC-123) in the source branch
 # name, the PR title, and the PR description, reads at most 5 tickets with Jira
 # Cloud REST API v2, and gives them to the reviewers. Scout sends the ticket
-# text to the AI provider. Authentication is HTTP Basic with the account email
-# and API token from the named systemd credentials.
+# text to the AI provider. Give the Jira account only the scope read:jira-work.
 # [jira]
 # Jira Cloud site URL without a path. Scout uses it for ticket links.
 # base_url = "https://example.atlassian.net"
@@ -75,8 +74,17 @@ clone_url = "git@bitbucket.org:my-workspace/repo-b.git"
 # cloud ID. The cloud ID is the "cloudId" value at
 # https://example.atlassian.net/_edge/tenant_info.
 # api_base_url = "https://api.atlassian.com/ex/jira/<cloud-id>"
+# Supported values: "basic" (default) or "oauth_client_credentials".
+# "basic" is HTTP Basic authentication with the account email and API token.
+# "oauth_client_credentials" uses the OAuth 2.0 client credentials of a
+# service account. Scout gets the access token from
+# https://auth.atlassian.com/oauth/token. This mode requires api_base_url.
+# auth = "basic"
+# Scout reads only the systemd credentials of the selected auth mode.
 # email_credential = "jira_email"
 # api_token_credential = "jira_api_token"
+# oauth_client_id_credential = "jira_oauth_client_id"
+# oauth_client_secret_credential = "jira_oauth_client_secret"
 
 # Optional feature council. It needs [jira]. One member for each provider in
 # agents.providers judges if the PR solves the right problem in the right way,
