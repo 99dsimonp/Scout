@@ -19,6 +19,7 @@ from .codex import CodexRunner
 from .comment_request import CommentRequestValidationError, has_scout_mention
 from .config import AppConfig, ConfigError, CredentialStore
 from .gitops import GitError, GitManager
+from .inline_publisher import author_ids
 from .jira import JiraClient, JiraCredentials, JiraError, find_issue_key
 from .models import PullRequest
 from .prompt import build_provider_prompt
@@ -342,8 +343,12 @@ class ScoutDaemon:
             )
             return
 
+        own_identities = self._own_identities()
         for comment in comments:
             if comment.get("deleted") is True:
+                continue
+            # Scout's own comments can quote a mention; they never request work.
+            if author_ids(comment) & own_identities:
                 continue
             comment_id = str(comment.get("id") or "")
             updated_on = str(comment.get("updated_on") or "")
@@ -406,6 +411,9 @@ class ScoutDaemon:
                 )
             except GitError as exc:
                 LOG.warning("cannot resolve requested inline snapshot repo=%s pr=%s error=%s", pr.repo_slug, pr.pr_id, exc)
+
+    def _own_identities(self) -> set:
+        return set(self._inline_dispatch().publisher.trusted_identities)
 
     def _resolve_inline_snapshot(self, pr: PullRequest) -> PullRequest:
         mirror = self.git.ensure_mirror(pr.workspace, pr.repo_slug, self.clone_urls[pr.repo_slug])

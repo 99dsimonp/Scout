@@ -332,6 +332,15 @@ class InlineDaemonTests(unittest.TestCase):
         self.assertEqual(self.round()["source_commit_hash"], "e" * 40)
         self.assertTrue(daemon.state.processed_pull_request_comment_review_requested("ws", "repo", 13, "20", "today"))
 
+    def test_own_comment_with_mention_is_not_a_request(self):
+        daemon = self.daemon
+        daemon.poll_once()
+        daemon.bitbucket.comments.append({"id": 20, "updated_on": "today", "user": {"account_id": "bot"},
+                                          "content": {"raw": "To ask for a new review, write @scout review."}})
+        daemon.poll_once()
+        self.assertEqual(daemon.providers["codex"].review_request_calls, [])
+        self.assertEqual(len(daemon.state.inline.list_rounds()), 1)
+
     def test_non_request_mention_does_not_create_round(self):
         daemon = self.daemon
         daemon.providers["codex"].review_requested = False
