@@ -253,6 +253,37 @@ class ConfigTests(unittest.TestCase):
             with self.subTest(jira=jira), self.assertRaises(ConfigError):
                 parse_config({"bitbucket": bitbucket, "jira": jira})
 
+    def test_parse_council_section(self):
+        raw = {
+            "bitbucket": {"workspace": "ws", "repositories": [
+                {"slug": "repo", "clone_url": "ssh://repo", "council_on_draft_pull_requests": True}]},
+            "agents": {"providers": ["codex", "claude"], "claude": {"enabled": True, "effort": "high"}},
+            "jira": {"base_url": "https://example.atlassian.net"},
+            "council": {"enabled": True, "chair": "claude", "max_rebuttal_rounds": 2, "codex": {"model": "cheap"}},
+        }
+        config = parse_config(raw)
+        self.assertTrue(config.council.enabled)
+        self.assertEqual(config.council.chair, "claude")
+        self.assertEqual(config.council.max_rebuttal_rounds, 2)
+        self.assertEqual(config.council.members["codex"].model, "cheap")
+        self.assertEqual(config.council.members["codex"].effort, "medium")
+        self.assertEqual(config.council.members["claude"].effort, "high")
+        self.assertTrue(config.bitbucket.repositories[0].council_on_draft_pull_requests)
+        default = parse_config(dict(raw, council={"enabled": True}))
+        self.assertEqual(default.council.chair, "codex")
+        self.assertEqual(default.council.max_rebuttal_rounds, 1)
+        self.assertFalse(parse_config({"bitbucket": raw["bitbucket"]}).council.enabled)
+        for change in (
+            {"jira": None},
+            {"council": {"enabled": True, "chair": "gemini"}},
+            {"council": {"enabled": True, "max_rebuttal_rounds": 4}},
+            {"council": {"enabled": True, "codex": {"effort": "max"}}},
+            {"agents": {"providers": ["codex"]}, "council": {"enabled": True, "chair": "claude"}},
+            {"agents": {"providers": ["codex"]}, "council": {"enabled": True, "claude": {"model": "x"}}},
+        ):
+            with self.subTest(change=change), self.assertRaises(ConfigError):
+                parse_config({key: value for key, value in dict(raw, **change).items() if value is not None})
+
     def test_rejects_unknown_bitbucket_auth(self):
         with self.assertRaises(ConfigError):
             parse_config(
