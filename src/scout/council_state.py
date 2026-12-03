@@ -183,10 +183,18 @@ class CouncilState:
                      or (t.status='running' and t.leased_until<=?))
                 order by r.created_at,r.id,t.provider""", (now, now)).fetchall()]
 
-    def claim_turn(self, run_id: str, round_: int, provider: str, lease_seconds: int) -> Optional[str]:
+    def claim_turn(self, run_id: str, round_: int, provider: str, lease_seconds: int,
+                   max_attempts: int) -> Optional[str]:
+        """Lease a turn. A turn whose attempts are used up fails instead, so a turn that
+        crashed the daemon at each attempt cannot hold the debate open for ever."""
         now, token = utcnow(), uuid.uuid4().hex
         with self.store.connect() as conn:
             conn.execute("begin immediate")
+            if conn.execute("""select 1 from council_turns where run_id=? and round=? and provider=?
+                    and status in ('pending','running') and attempts>=?""",
+                    (run_id, round_, provider, max_attempts)).fetchone():
+                self._fail_turn(conn, run_id, round_, provider, "attempts exhausted", now)
+                return None
             changed = conn.execute("""update council_turns set status='running',lease_token=?,leased_until=?,
                 attempts=attempts+1 where run_id=? and round=? and provider=?
                 and ((status='pending' and (retry_after is null or retry_after<=?)) or (status='running' and leased_until<=?))
@@ -264,9 +272,11 @@ class CouncilState:
                 (run_id, round_, provider, now)).fetchone()
             if other:
                 return self._fail_turn(conn, run_id, round_, provider, reason[:2000], now)
+            # A cooldown wait gives back the attempt of this claim, as review cooldowns do.
             conn.execute("""update council_turns set status='pending',lease_token=null,leased_until=null,
-                recovery_deadline_at=coalesce(recovery_deadline_at,?) where run_id=? and round=? and provider=?""",
-                (_after(now, recovery_seconds), run_id, round_, provider))
+                attempts=max(attempts-?,0),recovery_deadline_at=coalesce(recovery_deadline_at,?)
+                where run_id=? and round=? and provider=?""",
+                (1 if token else 0, _after(now, recovery_seconds), run_id, round_, provider))
             return False
 
     def fail_turn(self, run_id: str, round_: int, provider: str, reason: str) -> bool:

@@ -1103,8 +1103,11 @@ recovery deadline (`queue.max_provider_recovery_seconds`) and retries after
 turn. A usage limit marks the provider cooldown. Cooldown in the middle of a
 debate copies the inline rule: if another member succeeded or can still run in
 this round, the turn fails at once; if it is the last one, it waits within its
-recovery deadline. Maintenance fails pending turns of providers that are no
-longer configured.
+recovery deadline, and that wait does not use an attempt. Each claim uses one
+attempt. A turn whose attempts are used up fails at its next claim, through the
+normal failure path, so a turn that stops the daemon at each attempt (for
+example after a restart) cannot hold the debate open for ever. Maintenance
+fails pending turns of providers that are no longer configured.
 
 ### Result
 

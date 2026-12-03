@@ -22,7 +22,7 @@ class CouncilStateTests(unittest.TestCase):
 
     def answer(self, run, provider, value):
         round_ = self.council.get_run(run["id"])["current_round"]
-        token = self.council.claim_turn(run["id"], round_, provider, 600)
+        token = self.council.claim_turn(run["id"], round_, provider, 600, max_attempts=3)
         self.assertIsNotNone(token)
         self.assertTrue(self.council.save_verdict(run["id"], round_, provider, token, value))
 
@@ -44,6 +44,15 @@ class CouncilStateTests(unittest.TestCase):
         self.answer(run, "codex", verdict())
         self.answer(run, "claude", verdict(way="no"))
         self.assertEqual(self.council.get_run(run["id"])["status"], "ready_to_publish")
+
+    def test_turn_that_crashes_every_attempt_fails_at_claim(self):
+        run = self.run_for(members=("codex",))
+        for _ in range(3):
+            self.assertIsNotNone(self.council.claim_turn(run["id"], 0, "codex", 600, max_attempts=3))
+            self.store.recover_abandoned_jobs()
+        self.assertIsNone(self.council.claim_turn(run["id"], 0, "codex", 600, max_attempts=3))
+        run = self.council.get_run(run["id"])
+        self.assertEqual((run["turns"][0]["status"], run["status"]), ("failed", "failed"))
 
     def test_round_zero_without_any_verdict_fails_the_run(self):
         run = self.run_for()

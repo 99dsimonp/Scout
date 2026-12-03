@@ -67,7 +67,7 @@ class CouncilDispatch:
                 continue
             dispatched = False
             try:
-                token = self.state.claim_turn(*key, self.lease_seconds())
+                token = self.state.claim_turn(*key, self.lease_seconds(), self.config.queue.max_attempts)
                 if token is None:
                     continue
                 run = self.state.get_run(turn["run_id"])
