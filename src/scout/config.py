@@ -199,6 +199,7 @@ class CommentsConfig:
 @dataclass(frozen=True)
 class JiraConfig:
     base_url: str
+    api_base_url: str
     email_credential: str
     api_token_credential: str
 
@@ -748,31 +749,46 @@ def _parse_jira_config(section: Any) -> Optional[JiraConfig]:
         return None
     if not isinstance(section, dict):
         raise ConfigError("jira must be a table")
-    base_url = _required_str(section, "base_url", "jira")
-    error = ConfigError(
-        "jira.base_url must be an https site URL without a path, for example https://example.atlassian.net"
+    base_url = _jira_url(
+        _required_str(section, "base_url", "jira"),
+        allow_path=False,
+        error="jira.base_url must be an https site URL without a path, for example https://example.atlassian.net",
     )
-    try:
-        parts = urlsplit(base_url)
-    except ValueError as exc:
-        raise error from exc
-    if (
-        parts.scheme != "https"
-        or not parts.hostname
-        or parts.username is not None
-        or parts.password is not None
-        or parts.path not in ("", "/")
-        or parts.query
-        or parts.fragment
-    ):
-        raise error
+    api_base_url = base_url
+    if "api_base_url" in section:
+        api_base_url = _jira_url(
+            section["api_base_url"],
+            allow_path=True,
+            error="jira.api_base_url must be an https URL without user information, query, or fragment",
+        )
     return JiraConfig(
-        base_url=base_url.rstrip("/"),
+        base_url=base_url,
+        api_base_url=api_base_url,
         email_credential=_credential_name(section.get("email_credential", "jira_email"), "jira.email_credential"),
         api_token_credential=_credential_name(
             section.get("api_token_credential", "jira_api_token"), "jira.api_token_credential"
         ),
     )
+
+
+def _jira_url(value: Any, allow_path: bool, error: str) -> str:
+    if not isinstance(value, str):
+        raise ConfigError(error)
+    try:
+        parts = urlsplit(value)
+    except ValueError as exc:
+        raise ConfigError(error) from exc
+    if (
+        parts.scheme != "https"
+        or not parts.hostname
+        or parts.username is not None
+        or parts.password is not None
+        or (not allow_path and parts.path not in ("", "/"))
+        or parts.query
+        or parts.fragment
+    ):
+        raise ConfigError(error)
+    return value.rstrip("/")
 
 
 def _credential_name(value: Any, label: str) -> str:
