@@ -1115,8 +1115,11 @@ member has a verdict), and `no_ticket`. The chair writes the body with one
 structured call. If the chair is in cooldown or the call fails, Scout uses a
 fixed template at once. Scout writes the heading, the verdict of each member,
 the notes about missing members and unreadable tickets, and the footer itself.
-Thus a chair text cannot remove the outcome heading, the split by member, or the
-advice notice. The chair prompt also forbids a claim of agreement for a split
+The verdict list comes before the body. The chair body is in a blockquote:
+every line has the quote prefix, code fence lines are escaped, and `<` becomes
+`&lt;`. Thus a chair text cannot look like Scout's sections, cannot put them
+in a code block, and cannot remove the outcome heading, the split by member,
+or the advice notice. The chair prompt also forbids a claim of agreement for a split
 or for one opinion. Scout neutralises `@` mentions and `<!--` in all model text,
 because the text derives from untrusted ticket content: an `@scout` in it must
 not trigger Scout, and a forged marker must not confuse publication recovery.

@@ -356,26 +356,40 @@ def _footer(members: Sequence[str], jira_keys: Sequence[str], marker: str) -> st
                 _member_list(members), source, marker)
 
 
+def _quote(text: str) -> str:
+    """Contain model Markdown in a blockquote that cannot open a code fence or raw HTML.
+
+    Every line gets the quote prefix, so a heading or a rule cannot end the quote,
+    and Scout's own sections after it stay outside.
+    """
+    lines = []
+    for line in text.replace("<", "&lt;").splitlines():
+        if line.lstrip().startswith(("```", "~~~")):
+            line = line.replace("`", "\\`").replace("~", "\\~")
+        lines.append("> " + line if line.strip() else ">")
+    return "\n".join(lines)
+
+
 def render_comment(kind: str, members: Sequence[str], latest: Mapping[str, Tuple[int, Mapping[str, Any]]],
                    final_round: int, jira_keys: Sequence[str], omitted_keys: Sequence[str], marker: str,
                    chair_text: Optional[str] = None) -> str:
     """Render the one PR comment of a run.
 
     `latest` maps each member with a verdict to (round, verdict). Scout writes the
-    heading, the verdict list, and the footer itself, so a chair cannot hide a
-    split, a missing member, or the advice notice. `chair_text` replaces only the
-    body; without it, Scout uses a fixed template.
+    heading, the verdict list, and the footer itself, and the verdict list comes
+    before the body. A chair text is the body, inside a blockquote, so it cannot
+    look like or swallow Scout's sections. Without it, Scout uses a fixed template.
     """
     verdicts = {name: item[1] for name, item in latest.items()}
     rounds = {name: item[0] for name, item in latest.items()}
     head = "**Scout council: advice for the author of this pull request**\n\n" + _heading(kind, members, verdicts, final_round)
-    tail = "\n\n" + _verdict_lines(members, verdicts, rounds, final_round)
+    head += "\n\n" + _verdict_lines(members, verdicts, rounds, final_round)
     if omitted_keys:
-        tail += "\n\nScout cannot read {}, so the council did not use {}.".format(
+        head += "\n\nScout cannot read {}, so the council did not use {}.".format(
             ", ".join(omitted_keys), "it" if len(omitted_keys) == 1 else "them")
-    tail += "\n\n" + _footer(members, jira_keys, marker)
+    tail = "\n\n" + _footer(members, jira_keys, marker)
     if chair_text is not None:
-        body = _truncate(neutralize_text(chair_text.strip()), MAX_CHAIR_CHARS)
+        body = _quote(_truncate(neutralize_text(chair_text.strip()), MAX_CHAIR_CHARS))
     else:
         body = _template_body(members, verdicts)
     room = BITBUCKET_COMMENT_MAX_LENGTH - len(head) - len(tail) - 2
