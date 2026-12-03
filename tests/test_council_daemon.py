@@ -427,10 +427,11 @@ class InlineCouncilTests(CouncilDaemonCase):
         daemon = self.daemon
         daemon.poll_once()
         self.drive()
-        council_comment = daemon.bitbucket.comments[-1]
+        # The only comment on the PR is the council comment.
+        self.assertEqual([c["content"]["raw"] for c in daemon.bitbucket.comments],
+                         [daemon.state.council.list_runs()[0]["final_body"]])
         round_ = daemon.state.inline.list_rounds()[0]
         history = daemon._inline_dispatch().publisher.history(round_)
-        self.assertNotIn(council_comment["id"], [item.id for item in history])
         self.assertEqual(history, [])
 
 
