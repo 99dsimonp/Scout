@@ -139,6 +139,36 @@ class SelectionRunnerTests(unittest.TestCase):
                     with self.assertRaises(ProcessLookupError):
                         os.kill(pid, 0)
 
+    def test_structured_call_runs_read_only_in_worktree_and_returns_usage(self):
+        expected = {"comment": "ok"}
+        for provider in ("codex", "claude"):
+            with self.subTest(provider=provider), tempfile.TemporaryDirectory() as tmp:
+                worktree = Path(tmp) / "worktree"
+                worktree.mkdir()
+                if provider == "codex":
+                    body = self.output_script("codex", json.dumps(expected)) + "print('tokens used\\n1,234')\n"
+                else:
+                    body = self.output_script("claude", json.dumps({"structured_output": expected, "result": "",
+                                                                    "usage": {"input_tokens": 3, "output_tokens": 4}}))
+                body += "(root / 'cwd').write_text(os.getcwd())\n"
+                runner = self.make_runner(provider, tmp, body)
+                result = runner.run_structured(
+                    worktree=str(worktree), prompt="Council prompt", schema_json='{"type":"object"}',
+                    model="m", effort="low", timeout_seconds=5, run_dir=str(Path(tmp) / "run"),
+                    is_superseded=lambda: False, file_prefix="{}-council".format(provider),
+                    additional_dirs=["/related"],
+                )
+                self.assertEqual(json.loads(result.final_message), expected)
+                self.assertEqual(result.usage["total_tokens"], 1234 if provider == "codex" else 7)
+                args = json.loads((Path(tmp) / "capture.json").read_text())["argv"]
+                self.assertEqual(args[args.index("--add-dir") + 1], "/related")
+                if provider == "codex":
+                    self.assertEqual(args[args.index("--cd") + 1], str(worktree))
+                    self.assertEqual(args[args.index("--sandbox") + 1], "read-only")
+                else:
+                    self.assertEqual((Path(tmp) / "cwd").read_text(), str(worktree))
+                    self.assertIn("Bash", args[args.index("--disallowedTools") + 1])
+
     def test_spawn_failure_is_provider_error(self):
         with tempfile.TemporaryDirectory() as tmp:
             runner = CodexRunner(codex_config(command="/missing/scout-provider"), CredentialStore("/tmp/unused"))
