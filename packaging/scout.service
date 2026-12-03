@@ -34,6 +34,15 @@ LoadCredential=bitbucket_api_key:/etc/scout/secrets/bitbucket_api_key
 # for example:
 # [Service]
 # LoadCredential=claude:/etc/scout/secrets/claude
+# The optional [jira] config section needs the Jira account email and API
+# token. Add them with a systemd drop-in, for example:
+# [Service]
+# LoadCredential=jira_email:/etc/scout/secrets/jira_email
+# LoadCredential=jira_api_token:/etc/scout/secrets/jira_api_token
+# For jira.auth = "oauth_client_credentials", add the OAuth client ID and
+# client secret instead:
+# LoadCredential=jira_oauth_client_id:/etc/scout/secrets/jira_oauth_client_id
+# LoadCredential=jira_oauth_client_secret:/etc/scout/secrets/jira_oauth_client_secret
 
 NoNewPrivileges=true
 PrivateTmp=true

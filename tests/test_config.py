@@ -230,6 +230,58 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(config.bitbucket.oauth_client_secret_credential, "bb_client_secret")
         self.assertEqual(config.bitbucket.oauth_token_url, "https://example.test/oauth/token")
 
+    def test_parse_optional_jira_section(self):
+        bitbucket = {
+            "workspace": "ws",
+            "repositories": [{"slug": "repo", "clone_url": "git@bitbucket.org:ws/repo.git"}],
+        }
+        self.assertIsNone(parse_config({"bitbucket": bitbucket}).jira)
+        config = parse_config({"bitbucket": bitbucket, "jira": {"base_url": "https://example.atlassian.net/"}})
+        self.assertEqual(config.jira.base_url, "https://example.atlassian.net")
+        self.assertEqual(config.jira.api_base_url, "https://example.atlassian.net")
+        self.assertEqual(config.jira.email_credential, "jira_email")
+        self.assertEqual(config.jira.api_token_credential, "jira_api_token")
+        self.assertEqual(config.jira.auth, "basic")
+        gateway = "https://api.atlassian.com/ex/jira/0123-cloud-id"
+        config = parse_config({
+            "bitbucket": bitbucket,
+            "jira": {"base_url": "https://example.atlassian.net", "api_base_url": gateway + "/"},
+        })
+        self.assertEqual((config.jira.base_url, config.jira.api_base_url), ("https://example.atlassian.net", gateway))
+        config = parse_config({
+            "bitbucket": bitbucket,
+            "jira": {"base_url": "https://example.atlassian.net", "api_base_url": gateway, "auth": "oauth_client_credentials"},
+        })
+        self.assertEqual(
+            (config.jira.auth, config.jira.oauth_client_id_credential, config.jira.oauth_client_secret_credential),
+            ("oauth_client_credentials", "jira_oauth_client_id", "jira_oauth_client_secret"),
+        )
+        for jira in (
+            {},
+            {"base_url": "http://example.atlassian.net"},
+            {"base_url": "https://example.atlassian.net/browse/ABC-1"},
+            {"base_url": "https://user:pw@example.atlassian.net"},
+            {"base_url": "https://example.atlassian.net?x=1"},
+            {"base_url": "https://"},
+            {"base_url": "https://example.atlassian.net", "api_token_credential": ""},
+            {"base_url": "https://example.atlassian.net", "email_credential": "../email"},
+            {"base_url": "https://example.atlassian.net", "api_base_url": "http://api.atlassian.com/ex/jira/1"},
+            {"base_url": "https://example.atlassian.net", "api_base_url": "https://u:p@api.atlassian.com/ex/jira/1"},
+            {"base_url": "https://example.atlassian.net", "api_base_url": "https://api.atlassian.com/ex/jira/1?x=1"},
+            {"base_url": "https://example.atlassian.net", "api_base_url": "https://api.atlassian.com/ex/jira/1#x"},
+            {"base_url": "https://example.atlassian.net", "api_base_url": ""},
+            {"base_url": "https://example.atlassian.net", "auth": "bearer", "api_base_url": gateway},
+            {"base_url": "https://example.atlassian.net", "auth": "oauth_client_credentials"},
+            {
+                "base_url": "https://example.atlassian.net",
+                "auth": "oauth_client_credentials",
+                "api_base_url": gateway,
+                "oauth_client_secret_credential": "a/b",
+            },
+        ):
+            with self.subTest(jira=jira), self.assertRaises(ConfigError):
+                parse_config({"bitbucket": bitbucket, "jira": jira})
+
     def test_rejects_unknown_bitbucket_auth(self):
         with self.assertRaises(ConfigError):
             parse_config(

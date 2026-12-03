@@ -36,8 +36,8 @@ patched release and a coordinated disclosure window with the reporter.
 
 In scope &mdash; please report:
 
-- Credential leakage: Bitbucket username, API key, SSH key, or provider API
-  keys ending up in logs, error messages, the SQLite state DB, the
+- Credential leakage: Bitbucket username, API key, SSH key, Jira API token,
+  Jira OAuth client secret or access token, or provider API keys ending up in logs, error messages, the SQLite state DB, the
   `review-log.jsonl`, the `provider-usage.jsonl`, or any file under
   `state_dir/runs/`.
 - Privilege escalation from the `scout` system user.
@@ -60,7 +60,8 @@ In scope &mdash; please report:
 - Bypasses of the configured tool allowlist that Scout passes to provider CLIs
   (Scout restricts Claude to read-only tools; a way to make Claude run shell
   or write files via Scout's invocation is in scope).
-- TLS verification bypasses or downgrade issues in the Bitbucket client.
+- TLS verification bypasses or downgrade issues in the Bitbucket or Jira
+  client.
 
 Out of scope:
 
@@ -125,6 +126,23 @@ related-repository findings reduce accidental misuse, but they are not a
 security or confidentiality control. Exfiltration from unrelated repositories,
 or from repositories the operator did not authorize for that audience, remains
 in scope as a vulnerability.
+
+### Jira ticket confidentiality boundary
+
+When the optional `[jira]` section is set, Scout reads the Jira tickets that a
+PR refers to (at most 5) and sends their text to the configured AI provider.
+This includes the description, comments, the parent, and directly linked
+issues. The provider can quote that text in its response, which can cause Scout
+to publish it in Bitbucket review text and retain it in raw logs under
+`state_dir/runs/`. The Jira account of Scout decides which tickets Scout can
+read. The PR author decides which keys the branch name, title, and description
+contain.
+
+Only configure Jira when every contributor or viewer who can read the review
+output may see the tickets that the Jira account can read. Use a Jira account
+with read access to only the projects that you approve for this audience. For a
+service account, give the scoped API token or the OAuth client credentials
+only the `read:jira-work` scope.
 
 If you operate Scout, the following reduce blast radius and should be in place
 before exposing the daemon to live PR traffic:

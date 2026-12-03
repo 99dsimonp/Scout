@@ -15,6 +15,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Dict, Iterator, List, Optional, Tuple
 
+from .jira import format_ticket_artifact
 from .models import PullRequest
 from .review_plan import count_changed_lines
 
@@ -195,6 +196,7 @@ class GitManager:
         pr: PullRequest,
         related_repositories: Optional[List[Dict[str, str]]] = None,
         pull_request_comments: Optional[List[Dict[str, object]]] = None,
+        jira_tickets: Optional[List[Dict[str, object]]] = None,
     ) -> Dict[str, object]:
         base_ref = pr.destination_commit_hash or pr.destination_branch
         merge_base = getattr(pr, "merge_base_hash", None) or self._git_capture(["-C", str(worktree), "merge-base", "HEAD", base_ref]).strip()
@@ -235,6 +237,10 @@ class GitManager:
             "related_repositories": list(related_repositories or []),
             "standards": self._write_standards(mirror, pr, merge_base, context_dir / "standards"),
         }
+        if jira_tickets:
+            context["jira_keys"] = [ticket["key"] for ticket in jira_tickets]
+            context["jira_tickets_path"] = str(context_dir / "jira_tickets.json")
+            (context_dir / "jira_tickets.json").write_text(format_ticket_artifact(jira_tickets), encoding="utf-8")
         context["context_path"] = str(context_dir / "context.json")
         (context_dir / "context.json").write_text(json.dumps(context, indent=2, sort_keys=True), encoding="utf-8")
         (context_dir / "diff.patch").write_text(diff, encoding="utf-8")

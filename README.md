@@ -152,6 +152,80 @@ The service applies only added repositories at runtime. Changes to existing
 repositories or to other sections apply after a restart. The service logs a
 warning when the file contains such changes.
 
+### Jira ticket context
+
+```toml
+[jira]
+base_url = "https://example.atlassian.net"   # Jira Cloud site, no path
+# api_base_url = "https://api.atlassian.com/ex/jira/<cloud-id>"   # scoped tokens only
+# auth = "basic"                             # or "oauth_client_credentials"
+email_credential = "jira_email"              # systemd credential names
+api_token_credential = "jira_api_token"
+# oauth_client_id_credential = "jira_oauth_client_id"
+# oauth_client_secret_credential = "jira_oauth_client_secret"
+```
+
+When this section is set, Scout finds Jira keys such as `ABC-123` in the PR
+source branch name, the PR title, and the PR description, in this order. Scout
+uses each key one time and uses at most 5 keys. A key is an upper-case word:
+`abc-123` is not a key. Scout ignores encoding and hash names such as `UTF-8`
+and `SHA-256`.
+
+For each key, Scout reads the ticket summary, description, type, status, parent,
+directly linked issues, and newest comments. It gives the tickets to the
+reviewers as context about the intent of the change. The reviewers find which
+ticket states the reason for the change. Scout limits the number of linked
+issues and comments, the size of each text, and the total size. All Jira
+requests of one review share a time limit of 30 seconds.
+
+If Scout cannot read a ticket, it leaves out that ticket and continues with the
+others. A key that Jira does not know (HTTP 404) is normal, because words in the
+PR text can have the key shape. Scout logs it at INFO level. Scout logs other
+failures (access denied, Jira not available) as warnings. A change to a ticket
+does not start a new review. Without a `[jira]` section, Scout does not contact
+Jira.
+
+The account of Scout must be able to read the tickets. Give it only the scope
+`read:jira-work` (read access to Jira work items). Three setups are possible:
+
+- **Normal account with a classic API token:** set only `base_url`. Scout sends
+  REST requests to the site.
+- **Service account with a scoped API token:** Atlassian service accounts can
+  only create scoped tokens, and a scoped token works only through the
+  Atlassian API gateway. Set `api_base_url` to
+  `https://api.atlassian.com/ex/jira/<cloud-id>`. The cloud ID is the `cloudId`
+  value at `https://<site>.atlassian.net/_edge/tenant_info`. Keep `base_url` as
+  the site URL, because Scout uses it for the ticket links.
+- **Service account with OAuth 2.0 client credentials:** set
+  `auth = "oauth_client_credentials"` and set `api_base_url` as for a scoped
+  token. Scout gets an access token from `https://auth.atlassian.com/oauth/token`
+  with the client ID and the client secret, and keeps it until 60 seconds
+  before it expires.
+
+The first two setups use HTTP Basic authentication with the account email and
+the API token (`auth = "basic"`, the default). Scout reads only the credentials
+of the selected `auth` mode. Add the credentials with a drop-in:
+
+```ini
+[Service]
+LoadCredential=jira_email:/etc/scout/secrets/jira_email
+LoadCredential=jira_api_token:/etc/scout/secrets/jira_api_token
+```
+
+For `auth = "oauth_client_credentials"`, use these credentials:
+
+```ini
+[Service]
+LoadCredential=jira_oauth_client_id:/etc/scout/secrets/jira_oauth_client_id
+LoadCredential=jira_oauth_client_secret:/etc/scout/secrets/jira_oauth_client_secret
+```
+
+> [!WARNING]
+> Scout sends the ticket text to the AI provider. This includes comments,
+> the parent, and linked issues. Excerpts can show up in PR comments. The PR
+> author chooses the keys, so only configure Jira if everyone who can read the
+> PRs may see every ticket that the Jira account can read.
+
 ### Providers
 
 ```toml
