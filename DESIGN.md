@@ -430,9 +430,12 @@ LoadCredential=bitbucket_ssh_key:/etc/scout/secrets/bitbucket_ssh_key
 LoadCredential=codex:/etc/scout/secrets/codex
 # Required only when agents.claude.auth_mode = "api"
 LoadCredential=claude:/etc/scout/secrets/claude
-# Required only when the [jira] section is set
+# Required only when the [jira] section is set with jira.auth = "basic"
 LoadCredential=jira_email:/etc/scout/secrets/jira_email
 LoadCredential=jira_api_token:/etc/scout/secrets/jira_api_token
+# Required only when jira.auth = "oauth_client_credentials"
+LoadCredential=jira_oauth_client_id:/etc/scout/secrets/jira_oauth_client_id
+LoadCredential=jira_oauth_client_secret:/etc/scout/secrets/jira_oauth_client_secret
 ```
 
 The daemon reads secrets from `$CREDENTIALS_DIRECTORY`.
@@ -915,8 +918,11 @@ turns this on. Without the section, Scout does not contact Jira.
 [jira]
 base_url = "https://example.atlassian.net"
 # api_base_url = "https://api.atlassian.com/ex/jira/<cloud-id>"
+# auth = "basic"
 email_credential = "jira_email"
 api_token_credential = "jira_api_token"
+# oauth_client_id_credential = "jira_oauth_client_id"
+# oauth_client_secret_credential = "jira_oauth_client_secret"
 ```
 
 `base_url` must be an https Jira Cloud site URL without a path, query, or user
@@ -930,9 +936,35 @@ not through the site URL. A classic token of a normal account works through the
 site URL, so `api_base_url` is not necessary for it. Both token types use HTTP
 Basic authentication with the account email.
 
-Scout reads the account email and API token from the named systemd credentials
-at startup. A configured section with a missing credential fails startup, as a
+`auth` selects the authentication mode. The values are the same as for
+`bitbucket.api_auth`:
+
+- `basic` (default): HTTP Basic authentication with the account email and the
+  API token.
+- `oauth_client_credentials`: OAuth 2.0 client credentials of an Atlassian
+  service account. Scout sends `POST https://auth.atlassian.com/oauth/token`
+  with the form fields `grant_type=client_credentials`, `client_id`, and
+  `client_secret`. Then it sends `Authorization: Bearer <access_token>` with
+  each REST request. These access tokens work only through the gateway, thus
+  `api_base_url` is required in this mode. Config validation fails without it.
+  The token URL is the module constant `OAUTH_TOKEN_URL` in `scout.jira`.
+
+In both modes, give the account only the scope `read:jira-work`.
+
+Scout reads only the credentials of the selected mode from the named systemd
+credentials at startup: `email_credential` and `api_token_credential` for
+`basic`, `oauth_client_id_credential` and `oauth_client_secret_credential` for
+`oauth_client_credentials`. Scout ignores the credential names of the other
+mode. A configured section with a missing credential fails startup, as a
 missing Bitbucket credential does.
+
+The client keeps the access token in memory. Review workers share the client,
+thus a lock protects the token. Scout gets a new token 60 seconds before the
+old token expires (`expires_in` in the token response). The lock does not cover
+the token request, thus two workers can get two tokens at the same time. If
+Jira answers HTTP 401 to a request with the token, Scout removes the token, and
+the next request gets a new token. Scout does not send the failed request
+again.
 
 Key detection:
 
@@ -979,7 +1011,9 @@ Failure handling: Jira must not fail or delay a review.
   Jira requests of one review job share one time budget of
   `FETCH_BUDGET_SECONDS` (30 seconds). When the budget is used, Scout does not
   start more requests. Thus five tickets with many links cannot delay a review
-  for minutes.
+  for minutes. The token request in `oauth_client_credentials` mode is part
+  of the request that needs the token: the two requests together use at most
+  the timeout of that request.
 - If the main request of a key fails, Scout leaves out that ticket, logs one
   message with the key and the reason, and continues with the other keys. Scout
   does not retry.
@@ -991,7 +1025,12 @@ Failure handling: Jira must not fail or delay a review.
 - `JiraError.permanent` is true for HTTP 401, 403, and 404 (the ticket is not
   readable). It is false for timeouts, network errors, HTTP 5xx, and invalid
   responses (a later attempt can succeed).
-- Logs and errors never contain the credentials.
+- A failed token request raises `JiraError` for that ticket. It is permanent
+  for HTTP 400, 401, and 403 (the endpoint refuses the client credentials). It
+  is not permanent for HTTP 429, HTTP 5xx, network errors, timeouts, and
+  responses without an `access_token`.
+- Logs and errors never contain the credentials, the access token, or the body
+  of the token request.
 
 Scout fetches the tickets in each provider job, at the same point where it
 reads the PR comments for the `comments.json` artifact. Like the comments, the

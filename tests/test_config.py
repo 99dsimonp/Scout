@@ -241,12 +241,21 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(config.jira.api_base_url, "https://example.atlassian.net")
         self.assertEqual(config.jira.email_credential, "jira_email")
         self.assertEqual(config.jira.api_token_credential, "jira_api_token")
+        self.assertEqual(config.jira.auth, "basic")
         gateway = "https://api.atlassian.com/ex/jira/0123-cloud-id"
         config = parse_config({
             "bitbucket": bitbucket,
             "jira": {"base_url": "https://example.atlassian.net", "api_base_url": gateway + "/"},
         })
         self.assertEqual((config.jira.base_url, config.jira.api_base_url), ("https://example.atlassian.net", gateway))
+        config = parse_config({
+            "bitbucket": bitbucket,
+            "jira": {"base_url": "https://example.atlassian.net", "api_base_url": gateway, "auth": "oauth_client_credentials"},
+        })
+        self.assertEqual(
+            (config.jira.auth, config.jira.oauth_client_id_credential, config.jira.oauth_client_secret_credential),
+            ("oauth_client_credentials", "jira_oauth_client_id", "jira_oauth_client_secret"),
+        )
         for jira in (
             {},
             {"base_url": "http://example.atlassian.net"},
@@ -261,6 +270,14 @@ class ConfigTests(unittest.TestCase):
             {"base_url": "https://example.atlassian.net", "api_base_url": "https://api.atlassian.com/ex/jira/1?x=1"},
             {"base_url": "https://example.atlassian.net", "api_base_url": "https://api.atlassian.com/ex/jira/1#x"},
             {"base_url": "https://example.atlassian.net", "api_base_url": ""},
+            {"base_url": "https://example.atlassian.net", "auth": "bearer", "api_base_url": gateway},
+            {"base_url": "https://example.atlassian.net", "auth": "oauth_client_credentials"},
+            {
+                "base_url": "https://example.atlassian.net",
+                "auth": "oauth_client_credentials",
+                "api_base_url": gateway,
+                "oauth_client_secret_credential": "a/b",
+            },
         ):
             with self.subTest(jira=jira), self.assertRaises(ConfigError):
                 parse_config({"bitbucket": bitbucket, "jira": jira})

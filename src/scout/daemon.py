@@ -19,7 +19,14 @@ from .codex import CodexRunner
 from .comment_request import CommentRequestValidationError, has_scout_mention
 from .config import AppConfig, ConfigError, CredentialStore
 from .gitops import GitError, GitManager
-from .jira import FETCH_BUDGET_SECONDS, JiraClient, JiraCredentials, JiraError, find_issue_keys
+from .jira import (
+    FETCH_BUDGET_SECONDS,
+    JiraClient,
+    JiraCredentials,
+    JiraError,
+    JiraOAuthCredentials,
+    find_issue_keys,
+)
 from .models import PullRequest
 from .prompt import build_provider_prompt
 from .provider import PROVIDER_COOLDOWN_STATUS, ProviderError, ProviderSuperseded
@@ -68,14 +75,17 @@ class ScoutDaemon:
         self.git = GitManager(config.service.state_dir, ssh_key_path=ssh_key_path)
         self.jira = None
         if config.jira is not None:
-            self.jira = JiraClient(
-                config.jira.base_url,
-                JiraCredentials(
+            if config.jira.auth == "oauth_client_credentials":
+                jira_credentials = JiraOAuthCredentials(
+                    client_id=credentials.read(config.jira.oauth_client_id_credential),
+                    client_secret=credentials.read(config.jira.oauth_client_secret_credential),
+                )
+            else:
+                jira_credentials = JiraCredentials(
                     email=credentials.read(config.jira.email_credential),
                     api_token=credentials.read(config.jira.api_token_credential),
-                ),
-                api_base_url=config.jira.api_base_url,
-            )
+                )
+            self.jira = JiraClient(config.jira.base_url, jira_credentials, api_base_url=config.jira.api_base_url)
         self.provider_names = list(config.agents.providers)
         runtime_provider_names = list(self.provider_names)
         risk_config = getattr(config.review, "risk", None)

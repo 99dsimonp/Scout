@@ -139,8 +139,11 @@ context_ref = "master"                     # defaults to the remote default bran
 [jira]
 base_url = "https://example.atlassian.net"   # Jira Cloud site, no path
 # api_base_url = "https://api.atlassian.com/ex/jira/<cloud-id>"   # scoped tokens only
+# auth = "basic"                             # or "oauth_client_credentials"
 email_credential = "jira_email"              # systemd credential names
 api_token_credential = "jira_api_token"
+# oauth_client_id_credential = "jira_oauth_client_id"
+# oauth_client_secret_credential = "jira_oauth_client_secret"
 ```
 
 When this section is set, Scout finds Jira keys such as `ABC-123` in the PR
@@ -163,25 +166,39 @@ failures (access denied, Jira not available) as warnings. A change to a ticket
 does not start a new review. Without a `[jira]` section, Scout does not contact
 Jira.
 
-Scout uses HTTP Basic authentication with an account email and an API token.
-The account must be able to read the tickets. Two account types are possible:
+The account of Scout must be able to read the tickets. Give it only the scope
+`read:jira-work` (read access to Jira work items). Three setups are possible:
 
 - **Normal account with a classic API token:** set only `base_url`. Scout sends
   REST requests to the site.
 - **Service account with a scoped API token:** Atlassian service accounts can
   only create scoped tokens, and a scoped token works only through the
-  Atlassian API gateway. Give the token the scope `read:jira-work` (read access
-  to Jira work items). Set `api_base_url` to
+  Atlassian API gateway. Set `api_base_url` to
   `https://api.atlassian.com/ex/jira/<cloud-id>`. The cloud ID is the `cloudId`
   value at `https://<site>.atlassian.net/_edge/tenant_info`. Keep `base_url` as
   the site URL, because Scout uses it for the ticket links.
+- **Service account with OAuth 2.0 client credentials:** set
+  `auth = "oauth_client_credentials"` and set `api_base_url` as for a scoped
+  token. Scout gets an access token from `https://auth.atlassian.com/oauth/token`
+  with the client ID and the client secret, and keeps it until 60 seconds
+  before it expires.
 
-Add the credentials with a drop-in:
+The first two setups use HTTP Basic authentication with the account email and
+the API token (`auth = "basic"`, the default). Scout reads only the credentials
+of the selected `auth` mode. Add the credentials with a drop-in:
 
 ```ini
 [Service]
 LoadCredential=jira_email:/etc/scout/secrets/jira_email
 LoadCredential=jira_api_token:/etc/scout/secrets/jira_api_token
+```
+
+For `auth = "oauth_client_credentials"`, use these credentials:
+
+```ini
+[Service]
+LoadCredential=jira_oauth_client_id:/etc/scout/secrets/jira_oauth_client_id
+LoadCredential=jira_oauth_client_secret:/etc/scout/secrets/jira_oauth_client_secret
 ```
 
 > [!WARNING]
