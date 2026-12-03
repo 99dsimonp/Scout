@@ -135,9 +135,15 @@ class ScoutDaemon:
         if recovered:
             LOG.info("recovered abandoned active review jobs count=%s", recovered)
         self._initialize_identity()
+        self._record_council_start()
+        self.cleanup_old_artifacts()
+
+    def _record_council_start(self) -> None:
         if self._council_enabled():
             LOG.info("council enabled since %s", self._council_enabled_at())
-        self.cleanup_old_artifacts()
+        else:
+            # The next enable records a new time, so PRs opened during a pause get no initial run.
+            self.state.council.clear_enabled_at()
 
     def _initialize_identity(self) -> None:
         identity = None

@@ -336,6 +336,17 @@ class CouncilTriggerTests(CouncilDaemonCase):
         self.daemon.poll_once()
         self.assertEqual([run["trigger"] for run in self.daemon.state.council.list_runs()], ["request"])
 
+    def test_enable_after_a_pause_records_a_new_timestamp(self):
+        daemon = self.daemon
+        with daemon.state.connect() as conn:
+            conn.execute("insert into council_settings(key,value) values('enabled_at','2000-01-01T00:00:00+00:00')")
+        daemon.config = replace(daemon.config, council=replace(daemon.config.council, enabled=False))
+        daemon._record_council_start()
+        daemon.config = replace(daemon.config, council=replace(daemon.config.council, enabled=True))
+        daemon.__dict__.pop("_council_enabled_since", None)
+        daemon._record_council_start()
+        self.assertGreater(daemon._council_enabled_at(), "2026-01-01")
+
     def test_missing_key_posts_one_notice_and_transient_jira_error_waits(self):
         daemon = self.daemon
         daemon.bitbucket.prs[0] = replace(daemon.bitbucket.prs[0], title="Retry", source_branch="feature/retry")

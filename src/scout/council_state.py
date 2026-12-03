@@ -78,6 +78,10 @@ class CouncilState:
             conn.execute("insert or ignore into council_settings(key,value) values('enabled_at',?)", (utcnow(),))
             return conn.execute("select value from council_settings where key='enabled_at'").fetchone()[0]
 
+    def clear_enabled_at(self) -> None:
+        with self.store.connect() as conn:
+            conn.execute("delete from council_settings where key='enabled_at'")
+
     def _run(self, conn, row) -> Optional[dict]:
         if row is None:
             return None

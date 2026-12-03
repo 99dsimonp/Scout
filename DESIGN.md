@@ -1131,7 +1131,9 @@ not trigger Scout, and a forged marker must not confuse publication recovery.
 
 - Initial: one run for each PR at the poll that sees it, when the PR has at
   least one readable ticket. Scout records `enabled_at` in `council_settings`
-  the first time it starts with the council enabled. Only PRs whose Bitbucket
+  the first time it starts with the council enabled. A start with the
+  council disabled deletes that time, so after a pause the next enable
+  records a new time. Only PRs whose Bitbucket
   `created_on` is later get an initial run; older open PRs get a run only on
   request. A partial unique index allows one initial run for each PR, so a
   second poll, a draft-to-ready change, or a restart gives no second run.

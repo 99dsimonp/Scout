@@ -351,7 +351,8 @@ Triggers:
 
 - **Initial run:** one run for each PR that Bitbucket created after the
   council was first enabled. Scout records that time in the state database
-  the first time it starts with the council enabled. Older open PRs get a run
+  the first time it starts with the council enabled. A start with the council
+  disabled deletes that time, so a new enable records a new one. Older open PRs get a run
   only on request.
 - **Request:** a PR comment with `@scout council` starts a new run, in both
   output modes. Scout ignores the request while a run for that PR is active.
