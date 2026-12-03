@@ -2230,6 +2230,7 @@ class _FakeStartupState:
     def __init__(self, recovered):
         self.recovered = recovered
         self.calls = []
+        self.council = SimpleNamespace(clear_enabled_at=lambda: None)
 
     def initialize(self):
         self.calls.append("initialize")
