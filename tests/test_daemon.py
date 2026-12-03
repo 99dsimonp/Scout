@@ -7,6 +7,7 @@ import time
 import unittest
 from concurrent.futures import Future
 from dataclasses import replace
+from io import BytesIO
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -1750,8 +1751,8 @@ class DaemonReviewLogTests(unittest.TestCase):
         cases = {
             "tickets": {
                 "ABC-7": issue("ABC-7"),
-                "NOPE-1": HTTPError("u", 404, "Not Found", {}, None),
-                "XYZ-3": HTTPError("u", 403, "Forbidden", {}, None),
+                "NOPE-1": HTTPError("u", 404, "Not Found", {}, BytesIO(b"")),
+                "XYZ-3": HTTPError("u", 403, "Forbidden", {}, BytesIO(b"")),
                 "DEF-2": issue("DEF-2"),
             },
             "jira unreachable": {key: OSError("connection refused") for key in ("ABC-7", "NOPE-1", "XYZ-3", "DEF-2")},

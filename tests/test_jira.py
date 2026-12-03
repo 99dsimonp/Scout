@@ -2,6 +2,7 @@ import base64
 import json
 import socket
 import unittest
+from io import BytesIO
 from unittest.mock import patch
 from urllib.error import HTTPError
 from urllib.parse import parse_qs, urlsplit
@@ -37,7 +38,7 @@ class FakeJira:
         if isinstance(issue, Exception):
             raise issue
         if issue is None:
-            raise HTTPError(request.full_url, 404, "Not Found", {}, None)
+            raise HTTPError(request.full_url, 404, "Not Found", {}, BytesIO(b""))
         return FakeResponse(issue)
 
 
@@ -98,7 +99,7 @@ class FetchTicketTests(unittest.TestCase):
             "inwardIssue": {"key": "IN-1", "fields": {"summary": "In 1"}},
         })
         issues = {
-            "OUT-1": HTTPError("u", 403, "Forbidden", {}, None),
+            "OUT-1": HTTPError("u", 403, "Forbidden", {}, BytesIO(b"")),
         }
         issues.update({
             "OUT-{}".format(i): _issue("OUT-{}".format(i), summary="Out {}".format(i), description="d")
@@ -185,10 +186,10 @@ class FetchTicketTests(unittest.TestCase):
 
     def test_main_issue_failure_says_if_it_is_permanent_without_credentials(self):
         failures = {
-            "not found": (HTTPError("u", 404, "Not Found", {}, None), True),
-            "denied": (HTTPError("u", 403, "Forbidden", {}, None), True),
-            "unauthorized": (HTTPError("u", 401, "Unauthorized", {}, None), True),
-            "server error": (HTTPError("u", 503, "Unavailable", {}, None), False),
+            "not found": (HTTPError("u", 404, "Not Found", {}, BytesIO(b"")), True),
+            "denied": (HTTPError("u", 403, "Forbidden", {}, BytesIO(b"")), True),
+            "unauthorized": (HTTPError("u", 401, "Unauthorized", {}, BytesIO(b"")), True),
+            "server error": (HTTPError("u", 503, "Unavailable", {}, BytesIO(b"")), False),
             "timeout": (socket.timeout("timed out"), False),
             "unreachable": (OSError("connection refused"), False),
             "invalid response": ([], False),
