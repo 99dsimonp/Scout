@@ -24,7 +24,7 @@ from scout.daemon import (
     _reap_worker_futures,
     _seconds_until_next_poll,
 )
-from scout.config import CredentialStore, parse_config
+from scout.config import CredentialStore, load_config, parse_config
 from scout.gitops import GitError, GitManager
 from scout.models import PullRequest
 from scout.provider import ProviderError, ProviderResult, ProviderSuperseded
@@ -2091,6 +2091,115 @@ class DaemonReviewLogTests(unittest.TestCase):
             daemon.run_job(review_job(provider="codex", attempts=3))
 
             self.assertEqual(daemon.state.retryable_failures, [(7, 3, 300)])
+
+
+class AddedRepositoryReloadTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name)
+        Path(self.tmp, "bitbucket_username").write_text("user\n", encoding="utf-8")
+        Path(self.tmp, "bitbucket_api_key").write_text("key\n", encoding="utf-8")
+        self.config_path = self.tmp / "config.toml"
+        self.base_text = (
+            '[service]\nstate_dir = "{}"\n\n'
+            '[bitbucket]\nworkspace = "ws"\n\n'
+            '[[bitbucket.repositories]]\nslug = "repo"\nclone_url = "ssh://repo"\n'
+        ).format(self.tmp)
+        self.config_path.write_text(self.base_text, encoding="utf-8")
+        self.daemon = ScoutDaemon(
+            load_config(str(self.config_path)), CredentialStore(str(self.tmp)), config_path=str(self.config_path)
+        )
+        self.daemon.state.initialize()
+        self.daemon.bitbucket = _FakeStartupBitbucket()
+        self.daemon.git = _FakeStartupGit()
+
+    def write_config(self, extra):
+        self.config_path.write_text(self.base_text + extra, encoding="utf-8")
+
+    def stored_repositories(self):
+        with self.daemon.state.connect() as conn:
+            return {
+                row["repo_slug"]: (row["clone_url"], row["enabled"])
+                for row in conn.execute("select repo_slug, clone_url, enabled from repositories")
+            }
+
+    def test_activates_added_repository_with_new_objects(self):
+        old_configs = self.daemon.repository_configs
+        old_repositories = self.daemon.config.bitbucket.repositories
+        self.write_config(
+            '\n[[bitbucket.repositories]]\nslug = "new"\nclone_url = "ssh://new"\n'
+            'related_repositories = ["repo"]\n'
+        )
+
+        self.daemon.apply_added_repositories()
+
+        self.assertEqual([repo.slug for repo in self.daemon.config.bitbucket.repositories], ["repo", "new"])
+        self.assertEqual(self.daemon.repository_configs["new"].related_repositories, ["repo"])
+        self.assertEqual(self.daemon.clone_urls["new"], "ssh://new")
+        self.assertEqual(self.stored_repositories(), {"new": ("ssh://new", 1)})
+        self.assertEqual(self.daemon.bitbucket.validated, ["new"])
+        self.assertEqual(self.daemon.git.validated, ["ssh://new"])
+        self.assertNotIn("new", old_configs)
+        self.assertEqual([repo.slug for repo in old_repositories], ["repo"])
+
+    def test_keeps_configuration_when_file_is_not_valid(self):
+        self.write_config('\n[[bitbucket.repositories]]\nslug = "new"\n')
+
+        with self.assertLogs("scout.daemon", level="INFO") as logs:
+            self.daemon.apply_added_repositories()
+            self.daemon.apply_added_repositories()
+            self.write_config('\n[[bitbucket.repositories]]\nslug = "new"\nclone_url = "ssh://new"\n')
+            self.daemon.apply_added_repositories()
+
+        errors = [message for message in logs.output if "config file is not valid" in message]
+        self.assertEqual(len(errors), 1)
+        self.assertIn("new", self.daemon.repository_configs)
+
+    def test_retries_repository_whose_validation_fails_and_waits_for_related_repository(self):
+        self.write_config(
+            '\n[[bitbucket.repositories]]\nslug = "broken"\nclone_url = "ssh://broken"\n'
+            '\n[[bitbucket.repositories]]\nslug = "user"\nclone_url = "ssh://user"\n'
+            'related_repositories = ["broken"]\n'
+        )
+        self.daemon.bitbucket.validate_repository = _fail_for("broken")
+
+        with self.assertLogs("scout.daemon", level="ERROR"):
+            self.daemon.apply_added_repositories()
+
+        self.assertEqual(sorted(self.daemon.repository_configs), ["repo"])
+        self.assertEqual(self.stored_repositories(), {})
+
+        self.daemon.bitbucket.validate_repository = lambda slug: None
+        self.daemon.apply_added_repositories()
+
+        self.assertEqual(sorted(self.daemon.repository_configs), ["broken", "repo", "user"])
+
+    def test_applies_only_additions_and_warns_about_other_changes(self):
+        self.config_path.write_text(
+            self.base_text.replace("ssh://repo", "ssh://moved")
+            + '\n[[bitbucket.repositories]]\nslug = "new"\nclone_url = "ssh://new"\n'
+            + '\n[review]\npolicy_version = "v2"\n',
+            encoding="utf-8",
+        )
+
+        with self.assertLogs("scout.daemon", level="WARNING") as logs:
+            self.daemon.apply_added_repositories()
+            self.daemon.apply_added_repositories()
+
+        warnings = [message for message in logs.output if "apply only after a restart" in message]
+        self.assertEqual(len(warnings), 1)
+        self.assertIn("changed_or_removed_repositories=repo", warnings[0])
+        self.assertIn("changed_sections=review", warnings[0])
+        self.assertEqual(self.daemon.clone_urls, {"repo": "ssh://repo", "new": "ssh://new"})
+        self.assertEqual(self.daemon.config.review.policy_version, "v1")
+
+
+def _fail_for(failing_slug):
+    def validate(slug):
+        if slug == failing_slug:
+            raise BitbucketError("Bitbucket HTTP 404", retryable=False)
+    return validate
 
 
 def _polling_daemon(report_exists, providers=None, output_mode="reports"):
