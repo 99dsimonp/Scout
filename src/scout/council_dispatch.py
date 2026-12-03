@@ -4,6 +4,7 @@ from __future__ import annotations
 import logging
 import threading
 import time
+from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
@@ -131,7 +132,7 @@ class CouncilDispatch:
         heartbeat_thread.start()
         try:
             if run["final_body"] is None:
-                if not self._eligible(run):
+                if not self._eligible(run, token):
                     return
                 try:
                     kind, body = self._compose(run, chair, lost)
@@ -156,10 +157,15 @@ class CouncilDispatch:
             stop.set()
             heartbeat_thread.join()
 
-    def _eligible(self, run: dict) -> bool:
+    def _eligible(self, run: dict, token: str) -> bool:
         pr = self.daemon.bitbucket.get_pull_request(run["repo_slug"], run["pr_id"])
         if self.daemon._council_pr_eligible(pr):
             return True
+        if pr.state == "OPEN" and self.daemon._council_pr_eligible(replace(pr, is_draft=False)):
+            # A draft can become ready again, so the run waits and keeps its one-time trigger.
+            LOG.info("council publication waits while the PR is a draft run=%s pr=%s", run["id"], run["pr_id"])
+            self.state.release_publication(run["id"], token, self.config.queue.publication_retry_backoff_seconds)
+            return False
         LOG.info("council run cancelled because the PR is not eligible run=%s pr=%s", run["id"], run["pr_id"])
         self.state.cancel_run(run["id"], "PR is no longer eligible")
         return False
@@ -237,7 +243,7 @@ class CouncilDispatch:
         if run["post_status"] != "ready":
             self.state.release_publication(run["id"], token)
             return
-        if not self._eligible(run):
+        if not self._eligible(run, token):
             return
         if run["post_attempts"] >= queue.publication_max_attempts:
             self.state.publication_failed(run["id"], token, "publication attempts exhausted")

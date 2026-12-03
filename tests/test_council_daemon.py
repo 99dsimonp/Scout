@@ -284,6 +284,27 @@ class CouncilPublicationTests(CouncilDaemonCase):
         self.assertIn("one opinion from Codex", post)
         self.assertIn("Claude did not give a verdict", post)
 
+    def test_draft_at_publication_waits_and_posts_when_ready(self):
+        daemon = self.daemon
+        daemon.repository_configs = {"repo": replace(daemon.repository_configs["repo"], ignore_draft_pull_requests=True)}
+        run = self.create_run()
+        daemon.bitbucket.prs[0] = replace(daemon.bitbucket.prs[0], is_draft=True)
+        self.drive()
+        self.assertEqual(daemon.bitbucket.posts, [])
+        self.assertNotEqual(self.council_run(run["id"])["status"], "cancelled")
+        daemon.bitbucket.prs[0] = replace(daemon.bitbucket.prs[0], is_draft=False)
+        with daemon.state.connect() as conn:
+            conn.execute("update council_runs set retry_after=null where id=?", (run["id"],))
+        self.drive()
+        self.assertEqual(self.council_run(run["id"])["status"], "completed")
+        self.assertEqual(len(daemon.bitbucket.posts), 1)
+
+    def test_closed_pr_at_publication_cancels_run(self):
+        run = self.create_run()
+        self.daemon.bitbucket.prs[0] = replace(self.daemon.bitbucket.prs[0], state="MERGED")
+        self.drive()
+        self.assertEqual(self.council_run(run["id"])["status"], "cancelled")
+
     def test_council_needs_own_identity_in_report_mode(self):
         daemon = self.daemon
         daemon.config = replace(daemon.config, bitbucket=replace(daemon.config.bitbucket, bot_account_id=None))

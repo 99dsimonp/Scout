@@ -1163,7 +1163,7 @@ keys as not readable.
 council_runs.status:
   debating -> ready_to_publish -> publishing -> completed
   debating -> failed                     (no verdict in round 0)
-  debating | ready_to_publish | publishing -> cancelled   (PR not eligible at publication)
+  debating | ready_to_publish | publishing -> cancelled   (PR closed, repository disabled, or branch ignored)
   ready_to_publish | publishing -> publication_failed     (attempts exhausted)
 
 council_runs.post_status (the publication intent):
@@ -1207,8 +1207,10 @@ would supersede or suppress code review rounds.
   command for them; a new request starts a new run.
 - Before the final text is saved and before each POST, Scout checks that the
   PR is open, its repository is enabled, its branches are not ignored, and it
-  is not a draft unless drafts get the council. An ineligible run is
-  cancelled; an uncertain POST stays `unknown`.
+  is not a draft unless drafts get the council. If only the draft rule
+  fails, the run waits with a backoff, because a draft can become ready
+  again and the initial trigger runs only one time. For other reasons the
+  run is cancelled; an uncertain POST stays `unknown`.
 - With the council enabled, Scout must know its own Bitbucket identity at
   startup in both output modes (`bitbucket.bot_account_id` or `GET /user`), or
   startup fails. Inline history never takes the council comment for a finding:
