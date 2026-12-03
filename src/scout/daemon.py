@@ -33,6 +33,7 @@ from .runtime_lock import RuntimeLock
 from .schema import (
     ReviewValidationError,
     ValidatedReview,
+    clear_unknown_standards,
     parse_review_json,
     summarize_findings,
     to_bitbucket_annotations,
@@ -800,6 +801,16 @@ class ScoutDaemon:
                     raise ProviderSuperseded("review superseded before publish")
                 parsed = parse_review_json(result.final_message)
                 validated = validate_review_output(parsed, max_findings=self.config.review.max_findings)
+                validated, cleared = clear_unknown_standards(
+                    validated, [standard["id"] for standard in context.get("standards", [])]
+                )
+                for annotation in cleared:
+                    LOG.warning(
+                        "removed unknown standard reference job=%s external_id=%s standard=%s",
+                        job.id,
+                        annotation["external_id"],
+                        annotation["standard"],
+                    )
                 if validated.annotations:
                     diff = context.get("diff")
                     if not isinstance(diff, str):

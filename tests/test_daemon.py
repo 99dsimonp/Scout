@@ -1723,7 +1723,7 @@ class DaemonReviewLogTests(unittest.TestCase):
                 with patch.object(client, "_request_json", side_effect=pages) as requests, \
                         patch.object(manager, "ensure_mirror", return_value=Path(tmp) / "mirror.git"), \
                         patch.object(manager, "create_worktree", return_value=worktree), \
-                        patch.object(manager, "_git_capture", side_effect=["c" * 40, diff, "src/app.py\n"]), \
+                        patch.object(manager, "_git_capture", side_effect=["c" * 40, diff, "src/app.py\n", ""]), \
                         patch.object(manager, "remove_worktree", side_effect=lambda *_: manager._make_writable(worktree)), \
                         patch.object(provider, "run", side_effect=run_with_context):
                     daemon.run_job(review_job(provider="codex", job_id=40, output_mode=output_mode))
@@ -1809,6 +1809,29 @@ class DaemonReviewLogTests(unittest.TestCase):
             review_log = json.loads(Path(tmp, "review-log.jsonl").read_text(encoding="utf-8"))
             self.assertEqual(review_log["recommendation"], "request_changes")
             self.assertEqual(review_log["findings_count"], 1)
+
+    def test_run_job_publishes_only_standards_loaded_for_the_review(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            payload = valid_review()
+            known = dict(payload.annotations[0], standard="error-handling")
+            unknown = dict(known, external_id="finding-002", line=13, summary="Second issue", standard="invented")
+            provider = _FakeProvider(final_message={
+                "recommendation": payload.recommendation,
+                "report": payload.report,
+                "annotations": [known, unknown],
+            })
+            daemon = _related_run_job_daemon(tmp, provider=provider)
+            daemon.git.standards = [{"id": "error-handling", "path": "/review/standards/error-handling.md"}]
+
+            with self.assertLogs("scout.daemon", "WARNING") as logs:
+                daemon.run_job(review_job(provider="codex", job_id=45))
+
+            self.assertIn("- error-handling: /review/standards/error-handling.md", provider.runs[0]["prompt"])
+            details = {item["summary"]: item["details"] for item in daemon.bitbucket.annotations[0][3]}
+            self.assertTrue(details[known["summary"]].startswith("Standard: error-handling\n"))
+            self.assertNotIn("Standard:", details["Second issue"])
+            self.assertTrue(any("standard=invented" in line for line in logs.output))
+            self.assertEqual(len(daemon.state.successes), 1)
 
     def test_run_job_report_mode_publishes_each_dead_code_warning_despite_verbose_general_finding(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -2487,6 +2510,7 @@ class _RelatedFakeGit(_FakeGit):
         self.prepared_related = None
         self.ensured = []
         self.diff = None
+        self.standards = []
 
     def ensure_mirror(self, workspace, repo_slug, clone_url):
         self.ensured.append((workspace, repo_slug, clone_url))
@@ -2506,6 +2530,7 @@ class _RelatedFakeGit(_FakeGit):
         if self.diff is not None:
             context["diff"] = self.diff
         context["related_repositories"] = list(related_repositories or [])
+        context["standards"] = self.standards
         return context
 
     def remove_worktree(self, mirror, worktree):

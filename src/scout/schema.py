@@ -4,7 +4,7 @@ import json
 import re
 from copy import deepcopy
 from dataclasses import dataclass
-from typing import Any, Dict, Iterable, List, Optional, Sequence
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 
 class ReviewValidationError(ValueError):
@@ -128,6 +128,28 @@ def filter_annotation_locations(
         report=review.report,
         annotations=annotations,
     )
+
+
+def clear_unknown_standards(
+    review: ValidatedReview, standard_ids: Iterable[str],
+) -> Tuple[ValidatedReview, List[Dict[str, Any]]]:
+    """Remove each standard reference that names no standard loaded for this review.
+
+    The finding stays; only the reference goes. Returns the new review and the
+    original annotations whose reference was removed.
+    """
+    known = set(standard_ids)
+    cleared = [
+        annotation for annotation in review.annotations
+        if annotation.get("standard") is not None and annotation["standard"] not in known
+    ]
+    if not cleared:
+        return review, []
+    annotations = [
+        dict(annotation, standard=None) if annotation in cleared else annotation
+        for annotation in review.annotations
+    ]
+    return ValidatedReview(review.recommendation, review.report, annotations), cleared
 
 
 def _changed_lines_by_side(diff: str) -> Dict[str, set]:
@@ -396,6 +418,9 @@ def to_pr_comment(
                     _reviewer_label(annotation["reviewer"]),
                     annotation["confidence"],
                 ),
+            ]
+            + ["   " + line for line in _standard_lines(annotation)]
+            + [
                 "   Why it matters: {}".format(annotation["details"]),
                 "   Smallest fix: {}".format(annotation["smallest_fix"]),
                 "",
@@ -442,6 +467,7 @@ def to_pr_comments(
             "Reviewer: {} / {} confidence".format(
                 _reviewer_label(annotation["reviewer"]), annotation["confidence"]
             ),
+        ] + _standard_lines(annotation) + [
             "Why it matters: {}".format(annotation["details"]),
             "Smallest fix: {}".format(annotation["smallest_fix"]),
         ])
@@ -609,7 +635,7 @@ def _validate_annotations(value: Any, max_findings: int) -> List[Dict[str, Any]]
             "confidence",
             "smallest_fix",
         }
-        allowed = required | {"suggested_change", "finding_kind"}
+        allowed = required | {"suggested_change", "finding_kind", "standard"}
         _require_keys(item, required, label)
         _reject_extra_keys(item, allowed, label)
         external_id = _nonempty_string(item["external_id"], "{}.external_id".format(label))
@@ -637,6 +663,8 @@ def _validate_annotations(value: Any, max_findings: int) -> List[Dict[str, Any]]
         _nonempty_string(item["smallest_fix"], "{}.smallest_fix".format(label))
         if "finding_kind" in item:
             _enum(item["finding_kind"], FINDING_KINDS, "{}.finding_kind".format(label))
+        if item.get("standard") is not None:
+            _nonempty_string(item["standard"], "{}.standard".format(label))
         if "suggested_change" in item:
             _validate_suggested_change(item["suggested_change"], "{}.suggested_change".format(label))
         converted.append(deepcopy(item))
@@ -704,11 +732,18 @@ def _report_data(
 
 
 def _format_details(annotation: Dict[str, Any], provider_label: str) -> str:
-    return (
+    # The standard comes first so that truncation cannot remove it.
+    prefix = "".join(line + "\n\n" for line in _standard_lines(annotation))
+    return prefix + (
         "Why it matters:\n{details}\n\n"
         "Suggested fix:\n{smallest_fix}\n\n"
         "Reviewer: {provider} / {reviewer} / {confidence} confidence"
     ).format(provider=provider_label, **annotation)
+
+
+def _standard_lines(annotation: Dict[str, Any]) -> List[str]:
+    standard = annotation.get("standard")
+    return ["Standard: {}".format(standard)] if standard else []
 
 
 def _format_inline_comment(
@@ -718,10 +753,11 @@ def _format_inline_comment(
     review_run_id: str,
     publication_marker: str = "",
 ) -> str:
+    standard = _standard_lines(annotation)
     body = "\n".join(
-        [
-            "**{}**".format(annotation["summary"]),
-            "",
+        ["**{}**".format(annotation["summary"]), ""]
+        + (standard + [""] if standard else [])
+        + [
             "What I found:",
             annotation["details"],
             "",

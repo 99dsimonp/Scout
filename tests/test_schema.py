@@ -10,6 +10,7 @@ from scout.schema import (
     BITBUCKET_COMMENT_MAX_LENGTH,
     ReviewValidationError,
     _changed_lines_by_side,
+    clear_unknown_standards,
     summarize_findings,
     parse_review_json,
     report_result_for_recommendation,
@@ -74,6 +75,46 @@ class SchemaTests(unittest.TestCase):
                 payload["annotations"][0]["finding_kind"] = kind
                 with self.assertRaisesRegex(ReviewValidationError, "finding_kind must be one of"):
                     validate_review_output(payload)
+
+    def test_standard_is_validated_and_unknown_ids_are_cleared(self):
+        for bad in ("", 1):
+            with self.subTest(standard=bad):
+                payload = valid_review()
+                payload["annotations"][0]["standard"] = bad
+                with self.assertRaisesRegex(ReviewValidationError, "standard must be a non-empty string"):
+                    validate_review_output(payload)
+        payload = valid_review()
+        known = dict(payload["annotations"][0], standard="error-handling")
+        unknown = dict(known, external_id="finding-002", standard="invented")
+        plain = dict(known, external_id="finding-003", standard=None)
+        payload["annotations"] = [known, unknown, plain]
+
+        review, cleared = clear_unknown_standards(validate_review_output(payload), ["error-handling"])
+
+        self.assertEqual([item["standard"] for item in review.annotations], ["error-handling", None, None])
+        self.assertEqual(cleared, [unknown])
+
+    def test_every_published_form_names_the_standard(self):
+        payload = valid_review()
+        general = dict(payload["annotations"][0], severity="CRITICAL", standard="error-handling",
+                       details="Explanation. " * 1000)
+        dead_code = dict(general, external_id="dead", finding_kind="dead_code", standard="dead-code")
+        payload["annotations"] = [general, dead_code]
+        review = validate_review_output(payload)
+
+        annotation = to_bitbucket_annotations(review)[0]
+        self.assertTrue(annotation["details"].startswith("Standard: error-handling\n"))
+        inline = {item["external_id"]: item["content"] for item in to_inline_pr_comments(review)}
+        self.assertIn("\n\nStandard: error-handling\n\nWhat I found:", inline["finding-001"])
+        outdated = to_outdated_pr_comment(review.annotations[0], "codex", "a" * 40)
+        self.assertIn("\n\nStandard: error-handling\n\nWhat I found:", outdated)
+        comments = to_pr_comments(review)
+        self.assertEqual(len(comments), 2)
+        self.assertIn("\nStandard: dead-code\n", comments[0])
+        self.assertIn("\n   Standard: error-handling\n", comments[1])
+        plain = validate_review_output(valid_review())
+        self.assertNotIn("Standard:", to_bitbucket_annotations(plain)[0]["details"])
+        self.assertNotIn("Standard:", to_inline_pr_comments(plain)[0]["content"])
 
     def test_provider_schemas_require_finding_kind(self):
         root = Path(__file__).resolve().parents[1]
