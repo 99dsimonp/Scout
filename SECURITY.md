@@ -129,17 +129,19 @@ in scope as a vulnerability.
 
 ### Jira ticket confidentiality boundary
 
-When the optional `[jira]` section is set, Scout reads the Jira ticket that a
-PR refers to and sends its text to the configured AI provider. This includes
-the description, comments, the parent, and directly linked issues. The provider
-can quote that text in its response, which can cause Scout to publish it in
-Bitbucket review text and retain it in raw logs under `state_dir/runs/`. The
-Jira account of Scout decides which tickets Scout can read, and the PR author
-decides which key the branch name or title contains.
+When the optional `[jira]` section is set, Scout reads the Jira tickets that a
+PR refers to (at most 5) and sends their text to the configured AI provider.
+This includes the description, comments, the parent, and directly linked
+issues. The provider can quote that text in its response, which can cause Scout
+to publish it in Bitbucket review text and retain it in raw logs under
+`state_dir/runs/`. The Jira account of Scout decides which tickets Scout can
+read. The PR author decides which keys the branch name, title, and description
+contain.
 
 Only configure Jira when every contributor or viewer who can read the review
 output may see the tickets that the Jira account can read. Use a Jira account
-with read access to only the projects that you approve for this audience.
+with read access to only the projects that you approve for this audience. For a
+service account, give the scoped API token only the `read:jira-work` scope.
 
 If you operate Scout, the following reduce blast radius and should be in place
 before exposing the daemon to live PR traffic:

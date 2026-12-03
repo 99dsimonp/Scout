@@ -192,7 +192,7 @@ class GitManager:
         pr: PullRequest,
         related_repositories: Optional[List[Dict[str, str]]] = None,
         pull_request_comments: Optional[List[Dict[str, object]]] = None,
-        jira_ticket: Optional[Dict[str, object]] = None,
+        jira_tickets: Optional[List[Dict[str, object]]] = None,
     ) -> Dict[str, object]:
         base_ref = pr.destination_commit_hash or pr.destination_branch
         merge_base = getattr(pr, "merge_base_hash", None) or self._git_capture(["-C", str(worktree), "merge-base", "HEAD", base_ref]).strip()
@@ -232,10 +232,10 @@ class GitManager:
             "comments_path": str(context_dir / "comments.json"),
             "related_repositories": list(related_repositories or []),
         }
-        if jira_ticket is not None:
-            context["jira_key"] = jira_ticket["key"]
-            context["jira_ticket_path"] = str(context_dir / "jira_ticket.json")
-            (context_dir / "jira_ticket.json").write_text(format_ticket_artifact(jira_ticket), encoding="utf-8")
+        if jira_tickets:
+            context["jira_keys"] = [ticket["key"] for ticket in jira_tickets]
+            context["jira_tickets_path"] = str(context_dir / "jira_tickets.json")
+            (context_dir / "jira_tickets.json").write_text(format_ticket_artifact(jira_tickets), encoding="utf-8")
         context["context_path"] = str(context_dir / "context.json")
         (context_dir / "context.json").write_text(json.dumps(context, indent=2, sort_keys=True), encoding="utf-8")
         (context_dir / "diff.patch").write_text(diff, encoding="utf-8")

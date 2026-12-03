@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+import copy
 import json
 import logging
 import re
@@ -15,11 +16,14 @@ from urllib.request import Request, urlopen
 LOG = logging.getLogger(__name__)
 
 REQUEST_TIMEOUT_SECONDS = 10
+# One budget for all Jira requests of one review job.
 FETCH_BUDGET_SECONDS = 30
+MAX_TICKETS = 5
 MAX_LINKED_ISSUES = 10
 MAX_COMMENTS = 20
 MAX_FIELD_BYTES = 8000
-MAX_ARTIFACT_BYTES = 64000
+MAX_TICKET_BYTES = 64000
+MAX_ARTIFACT_BYTES = 200000
 TRUNCATION_MARKER = "\n[Scout truncated this text to {} bytes]".format(MAX_FIELD_BYTES)
 
 # A key is a separate word: letters and digits continue a word, all other
@@ -27,14 +31,23 @@ TRUNCATION_MARKER = "\n[Scout truncated this text to {} bytes]".format(MAX_FIELD
 # "_" and "/" as separators.
 _ISSUE_KEY = re.compile(r"(?<![^\W_])([A-Z][A-Z0-9]+-[0-9]+)(?![^\W_])")
 # Encoding and hash names such as UTF-8 or SHA-256 have the key shape but are
-# frequent in PR titles. Scout ignores them and uses the next match.
+# frequent in PR titles. Scout ignores them.
 _NON_KEY_PROJECTS = frozenset({"UTF", "UCS", "SHA"})
 _ISSUE_FIELDS = ("summary", "description", "issuetype", "status", "parent", "issuelinks", "comment")
 _RELATED_FIELDS = ("summary", "description")
 
 
 class JiraError(RuntimeError):
-    pass
+    """`permanent` is True when the ticket is not readable (HTTP 401, 403, 404).
+
+    It is False when a later attempt can succeed (timeout, network error, HTTP
+    5xx, invalid response).
+    """
+
+    def __init__(self, message: str, permanent: bool = False, status_code: Optional[int] = None):
+        super().__init__(message)
+        self.permanent = permanent
+        self.status_code = status_code
 
 
 @dataclass(frozen=True)
@@ -43,24 +56,35 @@ class JiraCredentials:
     api_token: str
 
 
-def find_issue_key(source_branch: str, title: str) -> Optional[str]:
-    for text in (source_branch, title):
+def find_issue_keys(source_branch: str, title: str, description: str) -> List[str]:
+    keys: List[str] = []
+    for text in (source_branch, title, description):
         for match in _ISSUE_KEY.finditer(text or ""):
             key = match.group(1)
-            if key.split("-", 1)[0] not in _NON_KEY_PROJECTS:
-                return key
-    return None
+            if key.split("-", 1)[0] in _NON_KEY_PROJECTS or key in keys:
+                continue
+            keys.append(key)
+            if len(keys) == MAX_TICKETS:
+                return keys
+    return keys
 
 
 class JiraClient:
-    def __init__(self, base_url: str, credentials: JiraCredentials, timeout: int = REQUEST_TIMEOUT_SECONDS):
+    def __init__(
+        self,
+        base_url: str,
+        credentials: JiraCredentials,
+        timeout: int = REQUEST_TIMEOUT_SECONDS,
+        api_base_url: Optional[str] = None,
+    ):
         self.base_url = base_url.rstrip("/")
+        self.api_base_url = (api_base_url or base_url).rstrip("/")
         self.credentials = credentials
         self.timeout = timeout
 
     def get_issue(self, key: str, fields: Sequence[str], timeout: Optional[float] = None) -> Dict[str, Any]:
         url = "{}/rest/api/2/issue/{}?{}".format(
-            self.base_url,
+            self.api_base_url,
             quote(key, safe=""),
             urlencode({"fields": ",".join(fields)}),
         )
@@ -69,14 +93,20 @@ class JiraClient:
             raise JiraError("Jira returned an issue without fields for {}".format(key))
         return payload
 
-    def fetch_ticket(self, key: str) -> Dict[str, Any]:
-        """Return the bounded ticket artifact for `key`.
+    def fetch_ticket(self, key: str, deadline: Optional[float] = None) -> Dict[str, Any]:
+        """Return the bounded ticket for `key`.
 
-        A failure of the main issue raises JiraError. A failure of the parent or
-        of a linked issue only sets its description to None.
+        `deadline` is a time.monotonic() value. Callers that fetch several
+        tickets give the same deadline to each call. A failure of the main issue
+        raises JiraError. A failure of the parent or of a linked issue only sets
+        its description to None.
         """
-        deadline = time.monotonic() + FETCH_BUDGET_SECONDS
-        issue = self.get_issue(key, _ISSUE_FIELDS)
+        if deadline is None:
+            deadline = time.monotonic() + FETCH_BUDGET_SECONDS
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise JiraError("Jira time budget used before {}".format(key))
+        issue = self.get_issue(key, _ISSUE_FIELDS, timeout=min(self.timeout, remaining))
         fields = issue["fields"]
         issue_key = _text(issue.get("key")) or key
 
@@ -126,7 +156,7 @@ class JiraClient:
                 "comments": total_comments - len(comments),
             },
         }
-        _fit_artifact(ticket)
+        _fit([ticket], MAX_TICKET_BYTES)
         return ticket
 
     def _related_issue(
@@ -146,7 +176,13 @@ class JiraClient:
             try:
                 fields = self.get_issue(key, _RELATED_FIELDS, timeout=min(self.timeout, remaining))["fields"]
             except JiraError as exc:
-                LOG.warning("cannot load related Jira issue key=%s related=%s reason=%s", issue_key, key, exc)
+                LOG.log(
+                    logging.INFO if exc.status_code == 404 else logging.WARNING,
+                    "cannot load related Jira issue key=%s related=%s reason=%s",
+                    issue_key,
+                    key,
+                    exc,
+                )
             else:
                 summary = _text(fields.get("summary")) or summary
                 description = _truncate(_text(fields.get("description")))
@@ -175,7 +211,11 @@ class JiraClient:
                 raw = response.read()
         except HTTPError as exc:
             exc.close()
-            raise JiraError("Jira HTTP {} for {}".format(exc.code, url)) from exc
+            raise JiraError(
+                "Jira HTTP {} for {}".format(exc.code, url),
+                permanent=exc.code in (401, 403, 404),
+                status_code=exc.code,
+            ) from exc
         except (OSError, HTTPException) as exc:
             raise JiraError("Jira request failed for {}: {}".format(url, exc)) from exc
         try:
@@ -187,22 +227,37 @@ class JiraClient:
         return parsed
 
 
-def format_ticket_artifact(ticket: Dict[str, Any]) -> str:
-    return json.dumps(ticket, indent=2, sort_keys=True, ensure_ascii=False)
+def format_ticket_artifact(tickets: List[Dict[str, Any]]) -> str:
+    """Serialize tickets as {"tickets": [...]} in at most MAX_ARTIFACT_BYTES."""
+    fitted = copy.deepcopy(tickets)
+    _fit(fitted, MAX_ARTIFACT_BYTES)
+    return _serialize(fitted)
 
 
-def _fit_artifact(ticket: Dict[str, Any]) -> None:
-    # The field limits keep the fixed part (summary, description, parent) far
-    # below MAX_ARTIFACT_BYTES, so dropping list entries always fits.
-    while len(format_ticket_artifact(ticket).encode("utf-8")) > MAX_ARTIFACT_BYTES:
-        if ticket["comments"]:
-            ticket["comments"].pop(0)
-            ticket["omitted"]["comments"] += 1
-        elif ticket["linked_issues"]:
-            ticket["linked_issues"].pop()
-            ticket["omitted"]["linked_issues"] += 1
-        else:
+def _serialize(tickets: List[Dict[str, Any]]) -> str:
+    return json.dumps({"tickets": tickets}, indent=2, sort_keys=True, ensure_ascii=False)
+
+
+def _size(tickets: List[Dict[str, Any]]) -> int:
+    return len(_serialize(tickets).encode("utf-8"))
+
+
+def _fit(tickets: List[Dict[str, Any]], limit: int) -> None:
+    # Remove one entry at a time from the largest ticket that still has list
+    # entries: first its oldest comment, then its last linked issue. The first
+    # ticket wins a tie, so the result is deterministic. The field limits keep
+    # the fixed part of MAX_TICKETS tickets below MAX_ARTIFACT_BYTES.
+    while _size(tickets) > limit:
+        candidates = [ticket for ticket in tickets if ticket["comments"] or ticket["linked_issues"]]
+        if not candidates:
             return
+        largest = max(candidates, key=lambda ticket: _size([ticket]))
+        if largest["comments"]:
+            largest["comments"].pop(0)
+            largest["omitted"]["comments"] += 1
+        else:
+            largest["linked_issues"].pop()
+            largest["omitted"]["linked_issues"] += 1
 
 
 def _truncate(text: str) -> str:

@@ -138,25 +138,45 @@ context_ref = "master"                     # defaults to the remote default bran
 ```toml
 [jira]
 base_url = "https://example.atlassian.net"   # Jira Cloud site, no path
+# api_base_url = "https://api.atlassian.com/ex/jira/<cloud-id>"   # scoped tokens only
 email_credential = "jira_email"              # systemd credential names
 api_token_credential = "jira_api_token"
 ```
 
-When this section is set, Scout finds a Jira key such as `ABC-123` in the PR
-source branch name. If the branch has no key, Scout looks in the PR title. Scout
-uses the first match. A key is an upper-case word: `abc-123` is not a key.
-Scout ignores encoding and hash names such as `UTF-8` and `SHA-256`.
+When this section is set, Scout finds Jira keys such as `ABC-123` in the PR
+source branch name, the PR title, and the PR description, in this order. Scout
+uses each key one time and uses at most 5 keys. A key is an upper-case word:
+`abc-123` is not a key. Scout ignores encoding and hash names such as `UTF-8`
+and `SHA-256`.
 
-Scout reads the ticket summary, description, type, status, parent, directly
-linked issues, and newest comments. It gives them to the reviewers as context
-about the intent of the change. Scout limits the number of linked issues and
-comments, and the size of each text. If Jira is not available or the ticket is
-not found, Scout logs a warning and runs the review without the ticket. A change
-to the ticket does not start a new review. Without a `[jira]` section, Scout
-does not contact Jira.
+For each key, Scout reads the ticket summary, description, type, status, parent,
+directly linked issues, and newest comments. It gives the tickets to the
+reviewers as context about the intent of the change. The reviewers find which
+ticket states the reason for the change. Scout limits the number of linked
+issues and comments, the size of each text, and the total size. All Jira
+requests of one review share a time limit of 30 seconds.
 
-Scout uses HTTP Basic authentication with the email and API token of a Jira
-account that can read the tickets. Add the credentials with a drop-in:
+If Scout cannot read a ticket, it leaves out that ticket and continues with the
+others. A key that Jira does not know (HTTP 404) is normal, because words in the
+PR text can have the key shape. Scout logs it at INFO level. Scout logs other
+failures (access denied, Jira not available) as warnings. A change to a ticket
+does not start a new review. Without a `[jira]` section, Scout does not contact
+Jira.
+
+Scout uses HTTP Basic authentication with an account email and an API token.
+The account must be able to read the tickets. Two account types are possible:
+
+- **Normal account with a classic API token:** set only `base_url`. Scout sends
+  REST requests to the site.
+- **Service account with a scoped API token:** Atlassian service accounts can
+  only create scoped tokens, and a scoped token works only through the
+  Atlassian API gateway. Give the token the scope `read:jira-work` (read access
+  to Jira work items). Set `api_base_url` to
+  `https://api.atlassian.com/ex/jira/<cloud-id>`. The cloud ID is the `cloudId`
+  value at `https://<site>.atlassian.net/_edge/tenant_info`. Keep `base_url` as
+  the site URL, because Scout uses it for the ticket links.
+
+Add the credentials with a drop-in:
 
 ```ini
 [Service]
@@ -167,7 +187,7 @@ LoadCredential=jira_api_token:/etc/scout/secrets/jira_api_token
 > [!WARNING]
 > Scout sends the ticket text to the AI provider. This includes comments,
 > the parent, and linked issues. Excerpts can show up in PR comments. The PR
-> author chooses the key, so only configure Jira if everyone who can read the
+> author chooses the keys, so only configure Jira if everyone who can read the
 > PRs may see every ticket that the Jira account can read.
 
 ### Providers
