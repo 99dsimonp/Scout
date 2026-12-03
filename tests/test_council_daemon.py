@@ -8,16 +8,19 @@ from pathlib import Path
 from scout.bitbucket import BitbucketError
 from scout.config import ConfigError, parse_config
 from scout.daemon import ScoutDaemon
+from scout.daemon import COUNCIL_TICKET_MAX_ATTEMPTS
 from scout.gitops import GitError
+from scout.jira import JiraError
 from scout.models import PullRequest
 from scout.provider import ProviderError, ProviderResult
 from scout.state import StateStore
 from test_council import verdict
-from test_daemon import _FakeGit, _FakeProvider
+from test_daemon import _FakeProvider
+from test_inline_daemon import InlineGit
 from test_inline_publisher import FakeBitbucket
 
 
-class CouncilGit(_FakeGit):
+class CouncilGit(InlineGit):
     def __init__(self):
         self.fail = None
         self.removed = []
@@ -66,7 +69,8 @@ class CouncilProvider(_FakeProvider):
 class CouncilBitbucket(FakeBitbucket):
     def __init__(self):
         super().__init__()
-        self.prs = [PullRequest("ws", "repo", 13, "ABC-1 Retry", "", "feature/ABC-1", "a" * 40, "main", "d" * 40)]
+        self.prs = [PullRequest("ws", "repo", 13, "ABC-1 Retry", "", "feature/ABC-1", "a" * 40, "main", "d" * 40,
+                                created_on="2099-01-01T00:00:00+00:00")]
 
     def list_open_pull_requests(self, repo):
         return list(self.prs)
@@ -77,13 +81,16 @@ class CouncilBitbucket(FakeBitbucket):
     def validate_repository(self, repo):
         pass
 
+    def report_exists(self, repo, commit, report_id):
+        return False
+
 
 class FakeJira:
     def __init__(self):
         self.errors = {}
         self.calls = []
 
-    def fetch_ticket(self, key):
+    def fetch_ticket(self, key, deadline=None):
         self.calls.append(key)
         if key in self.errors:
             raise self.errors[key]
@@ -283,6 +290,107 @@ class CouncilPublicationTests(CouncilDaemonCase):
         daemon.bitbucket.current_user = lambda: (_ for _ in ()).throw(BitbucketError("forbidden"))
         with self.assertRaises(ConfigError):
             daemon._initialize_identity()
+
+
+
+class CouncilTriggerTests(CouncilDaemonCase):
+    def test_polls_and_restart_give_exactly_one_initial_run(self):
+        self.daemon.poll_once()
+        self.daemon.poll_once()
+        self.drive()
+        self.daemon._council_enabled_since = self.daemon.state.council.record_enabled_at()
+        restarted = self.daemon
+        del restarted._council_dispatcher
+        restarted.state.recover_abandoned_jobs()
+        restarted.poll_once()
+        self.assertEqual(len(self.daemon.state.council.list_runs()), 1)
+        self.assertEqual(self.daemon.jira.calls, ["ABC-1"])
+        self.assertEqual(len(self.daemon.bitbucket.posts), 1)
+
+    def test_pr_opened_before_the_council_was_enabled_gets_no_initial_run(self):
+        self.daemon.bitbucket.prs[0] = replace(self.daemon.bitbucket.prs[0], created_on="2000-01-01T00:00:00Z")
+        self.daemon.poll_once()
+        self.assertEqual(self.daemon.state.council.list_runs(), [])
+        self.daemon.bitbucket.comments.append({"id": 30, "updated_on": "t", "content": {"raw": "@scout council please"}})
+        self.daemon.poll_once()
+        self.assertEqual([run["trigger"] for run in self.daemon.state.council.list_runs()], ["request"])
+
+    def test_missing_key_posts_one_notice_and_transient_jira_error_waits(self):
+        daemon = self.daemon
+        daemon.bitbucket.prs[0] = replace(daemon.bitbucket.prs[0], title="Retry", source_branch="feature/retry")
+        daemon.poll_once()
+        daemon.poll_once()
+        self.drive()
+        self.assertEqual(len(daemon.bitbucket.posts), 1)
+        self.assertIn("did not find a Jira key", daemon.bitbucket.posts[0])
+
+        other = replace(daemon.bitbucket.prs[0], pr_id=14, title="ABC-2 Retry")
+        daemon.bitbucket.prs = [other]
+        daemon.jira.errors["ABC-2"] = JiraError("Jira unreachable")
+        for _ in range(COUNCIL_TICKET_MAX_ATTEMPTS - 1):
+            daemon.poll_once()
+            self.assertEqual(daemon.state.council.list_runs(pr_id=14), [])
+        daemon.poll_once()
+        self.assertEqual([run["final_kind"] for run in daemon.state.council.list_runs(pr_id=14)], ["no_ticket"])
+
+    def test_unreadable_ticket_is_left_out_and_named(self):
+        daemon = self.daemon
+        daemon.bitbucket.prs[0] = replace(daemon.bitbucket.prs[0], description="See also ABC-9.")
+        daemon.jira.errors["ABC-9"] = JiraError("Jira HTTP 404", permanent=True, status_code=404)
+        daemon.poll_once()
+        run = daemon.state.council.list_runs()[0]
+        self.assertEqual((run["jira_keys"], run["omitted_keys"]), (["ABC-1"], ["ABC-9"]))
+        self.drive()
+        self.assertIn("ABC-9", daemon.providers["codex"].structured[0]["prompt"])
+        self.assertIn("Scout cannot read ABC-9", daemon.bitbucket.posts[0])
+
+    def test_request_while_run_is_active_is_ignored(self):
+        daemon = self.daemon
+        daemon.poll_once()
+        daemon.bitbucket.comments.append({"id": 30, "updated_on": "t", "content": {"raw": "@scout council"}})
+        daemon.poll_once()
+        self.assertEqual(len(daemon.state.council.list_runs()), 1)
+        self.assertIsNotNone(daemon.state.processed_pull_request_comment_review_requested("ws", "repo", 13, "30", "t"))
+
+
+class InlineCouncilTests(CouncilDaemonCase):
+    output_mode = "inline_comments"
+    repository = {"council_on_draft_pull_requests": True}
+
+    def test_flagged_draft_gets_council_only_and_review_starts_when_ready(self):
+        daemon = self.daemon
+        daemon.bitbucket.prs[0] = replace(daemon.bitbucket.prs[0], is_draft=True)
+        daemon.poll_once()
+        self.assertEqual(len(daemon.state.council.list_runs()), 1)
+        self.assertEqual(daemon.state.inline.list_rounds(), [])
+        with daemon.state.connect() as conn:
+            self.assertEqual(conn.execute("select count(*) from review_jobs").fetchone()[0], 0)
+        daemon.bitbucket.prs[0] = replace(daemon.bitbucket.prs[0], is_draft=False)
+        daemon.poll_once()
+        self.assertEqual(len(daemon.state.inline.list_rounds()), 1)
+        self.assertEqual(len(daemon.state.council.list_runs()), 1)
+
+    def test_council_request_creates_run_and_no_review_round(self):
+        daemon = self.daemon
+        daemon.bitbucket.prs[0] = replace(daemon.bitbucket.prs[0], created_on="2000-01-01T00:00:00+00:00")
+        daemon.poll_once()
+        daemon.bitbucket.comments.append({"id": 30, "updated_on": "t", "content": {"raw": "@scout council"}})
+        daemon.bitbucket.comments.append({"id": 31, "updated_on": "t", "user": {"account_id": "bot"},
+                                          "content": {"raw": "To ask for a new run, write @scout council."}})
+        daemon.poll_once()
+        self.assertEqual(len(daemon.state.inline.list_rounds()), 1)
+        self.assertEqual([run["trigger"] for run in daemon.state.council.list_runs()], ["request"])
+        self.assertEqual(daemon.providers["codex"].review_request_calls, [])
+
+    def test_inline_history_does_not_take_council_comment_as_finding(self):
+        daemon = self.daemon
+        daemon.poll_once()
+        self.drive()
+        council_comment = daemon.bitbucket.comments[-1]
+        round_ = daemon.state.inline.list_rounds()[0]
+        history = daemon._inline_dispatch().publisher.history(round_)
+        self.assertNotIn(council_comment["id"], [item.id for item in history])
+        self.assertEqual(history, [])
 
 
 if __name__ == "__main__":
