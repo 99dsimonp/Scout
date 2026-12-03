@@ -23,6 +23,7 @@ Behavior, invariants, and rationale live in [DESIGN.md](DESIGN.md).
 - [Install](#install)
 - [Setup](#setup)
 - [Configuration](#configuration)
+- [Standards](#standards)
 - [Output modes](#output-modes)
 - [Operations](#operations)
 - [Development](#development)
@@ -199,6 +200,32 @@ model = "gpt-6.1-sol"
 effort = "medium"
 timeout_seconds = 120
 ```
+
+## Standards
+
+Put your coding standards in `.scout/standards/` of a reviewed repository, one
+Markdown file for each standard. Only files directly in that directory count.
+The file name without `.md` is the standard id. Scout gives the standards to the
+reviewers, and each finding for a broken standard names it with a
+`Standard: <id>` line.
+
+```markdown
+<!-- .scout/standards/error-handling.md -->
+# Error handling
+
+- Do not catch an exception and ignore it. Log it or raise it again.
+- A function that changes state must roll back the change when it fails.
+```
+
+Scout reads the standards from the merge base, not from the PR. A PR that
+changes a standard does not change the policy that reviews it. Scout skips a
+file over 16 KiB, a file that is not UTF-8, a file with an id that is not a
+simple name (letters, digits, `.`, `_`, `-`), and all files after the first 20.
+It logs a warning for each skipped file.
+
+> [!NOTE]
+> Standards do not affect review identity. Bump `review.policy_version` after
+> you change them if open PRs should be reviewed again.
 
 ## Output modes
 
