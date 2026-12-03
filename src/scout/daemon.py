@@ -7,7 +7,7 @@ import os
 import re
 import threading
 import time
-from dataclasses import asdict
+from dataclasses import asdict, fields, replace
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from datetime import datetime, timezone
 from pathlib import Path
@@ -17,7 +17,7 @@ from .bitbucket import BitbucketClient, BitbucketCredentials, BitbucketError
 from .claude import ClaudeRunner
 from .codex import CodexRunner
 from .comment_request import CommentRequestValidationError, has_scout_mention
-from .config import AppConfig, ConfigError, CredentialStore
+from .config import AppConfig, ConfigError, CredentialStore, RepositoryConfig, parse_config_bytes
 from .gitops import GitError, GitManager
 from .jira import (
     FETCH_BUDGET_SECONDS,
@@ -41,6 +41,7 @@ from .runtime_lock import RuntimeLock
 from .schema import (
     ReviewValidationError,
     ValidatedReview,
+    clear_unknown_standards,
     parse_review_json,
     summarize_findings,
     to_bitbucket_annotations,
@@ -59,8 +60,11 @@ _RISK_CAPACITY_POLL_SECONDS = 1.0
 
 
 class ScoutDaemon:
-    def __init__(self, config: AppConfig, credentials: CredentialStore):
+    def __init__(self, config: AppConfig, credentials: CredentialStore, config_path: Optional[str] = None):
         self.config = config
+        self.config_path = config_path
+        self._config_file_state: Optional[str] = None
+        self._pending_repositories: Tuple[RepositoryConfig, ...] = ()
         self.credentials = credentials
         self.state = StateStore(config.service.state_db)
         self.bitbucket = BitbucketClient(
@@ -131,12 +135,7 @@ class ScoutDaemon:
         self.state.initialize()
         Path(self.config.service.state_dir).mkdir(parents=True, exist_ok=True)
         for repo in self.config.bitbucket.repositories:
-            self.state.upsert_repository(
-                self.config.bitbucket.workspace,
-                repo.slug,
-                repo.clone_url,
-                enabled=getattr(repo, "review_enabled", True),
-            )
+            self._register_repository(repo)
         self.validate_startup()
         recovered = self.state.recover_abandoned_jobs()
         if recovered:
@@ -147,8 +146,7 @@ class ScoutDaemon:
 
     def validate_startup(self) -> None:
         for repo in self.config.bitbucket.repositories:
-            self.bitbucket.validate_repository(repo.slug)
-            self.git.validate_clone_url(repo.clone_url)
+            self._validate_repository(repo)
         for name, provider in self.providers.items():
             try:
                 provider.validate_startup()
@@ -161,6 +159,109 @@ class ScoutDaemon:
                     PROVIDER_COOLDOWN_STATUS,
                 )
 
+    def _register_repository(self, repo) -> None:
+        self.state.upsert_repository(
+            self.config.bitbucket.workspace,
+            repo.slug,
+            repo.clone_url,
+            enabled=getattr(repo, "review_enabled", True),
+        )
+
+    def _validate_repository(self, repo) -> None:
+        self.bitbucket.validate_repository(repo.slug)
+        self.git.validate_clone_url(repo.clone_url)
+
+    def apply_added_repositories(self) -> None:
+        if self.config_path is None:
+            return
+        try:
+            data = Path(self.config_path).read_bytes()
+            file_state = hashlib.sha256(data).hexdigest()
+        except OSError as exc:
+            data = None
+            file_state = "unreadable: {}".format(exc)
+        if file_state != self._config_file_state:
+            self._config_file_state = file_state
+            if data is None:
+                LOG.error("cannot read config file; keep the current configuration path=%s error=%s",
+                          self.config_path, file_state)
+            else:
+                self._load_added_repositories(data)
+        if self._pending_repositories:
+            self._activate_pending_repositories()
+
+    def _load_added_repositories(self, data: bytes) -> None:
+        try:
+            new_config = parse_config_bytes(data)
+        except (ValueError, TypeError, AttributeError) as exc:
+            LOG.error("config file is not valid; keep the current configuration path=%s error=%s",
+                      self.config_path, exc)
+            return
+        active = self.repository_configs
+        new_repositories = {repo.slug: repo for repo in new_config.bitbucket.repositories}
+        self._pending_repositories = tuple(
+            repo for repo in new_config.bitbucket.repositories if repo.slug not in active
+        )
+        changed_repositories = sorted(
+            slug for slug, repo in active.items() if new_repositories.get(slug) != repo
+        )
+        current_sections = _without_repositories(self.config)
+        new_sections = _without_repositories(new_config)
+        changed_sections = [
+            section.name for section in fields(AppConfig)
+            if getattr(new_sections, section.name) != getattr(current_sections, section.name)
+        ]
+        if changed_repositories or changed_sections:
+            LOG.warning(
+                "config file has changes that apply only after a restart path=%s "
+                "changed_or_removed_repositories=%s changed_sections=%s",
+                self.config_path,
+                ",".join(changed_repositories) or "-",
+                ",".join(changed_sections) or "-",
+            )
+
+    def _activate_pending_repositories(self) -> None:
+        workspace = self.config.bitbucket.workspace
+        ready = {}
+        for repo in self._pending_repositories:
+            try:
+                self._validate_repository(repo)
+            except (BitbucketError, GitError) as exc:
+                LOG.error("cannot activate added repository; retry at next poll workspace=%s repo=%s error=%s",
+                          workspace, repo.slug, exc)
+                continue
+            ready[repo.slug] = repo
+        # A worker gets each related repository from repository_configs. Thus a new
+        # repository becomes active only when all of its related repositories are active.
+        while True:
+            blocked = [
+                slug for slug, repo in ready.items()
+                if any(related not in self.repository_configs and related not in ready
+                       for related in repo.related_repositories)
+            ]
+            if not blocked:
+                break
+            for slug in blocked:
+                LOG.error("cannot activate added repository until its related repositories are active; "
+                          "retry at next poll workspace=%s repo=%s", workspace, slug)
+                del ready[slug]
+        if not ready:
+            return
+        for repo in ready.values():
+            self._register_repository(repo)
+        repositories = list(self.config.bitbucket.repositories) + list(ready.values())
+        # Worker threads read these references without a lock. Build new objects
+        # and replace the references. Do not change the objects in place.
+        self.repository_configs = {repo.slug: repo for repo in repositories}
+        self.clone_urls = {repo.slug: repo.clone_url for repo in repositories}
+        self.config = replace(self.config, bitbucket=replace(self.config.bitbucket, repositories=repositories))
+        self._pending_repositories = tuple(
+            repo for repo in self._pending_repositories if repo.slug not in ready
+        )
+        for repo in ready.values():
+            LOG.info("activated added repository workspace=%s repo=%s review_enabled=%s",
+                     workspace, repo.slug, repo.review_enabled)
+
     def run_forever(self) -> None:
         with RuntimeLock(self.config.service.state_dir):
             self.initialize()
@@ -170,6 +271,7 @@ class ScoutDaemon:
                 while True:
                     now = time.monotonic()
                     if now >= next_poll_at:
+                        self.apply_added_repositories()
                         self.poll_once()
                         next_poll_at = time.monotonic() + self.config.polling.interval_seconds
                         if not futures:
@@ -822,6 +924,16 @@ class ScoutDaemon:
                     raise ProviderSuperseded("review superseded before publish")
                 parsed = parse_review_json(result.final_message)
                 validated = validate_review_output(parsed, max_findings=self.config.review.max_findings)
+                validated, cleared = clear_unknown_standards(
+                    validated, [standard["id"] for standard in context.get("standards", [])]
+                )
+                for annotation in cleared:
+                    LOG.warning(
+                        "removed unknown standard reference job=%s external_id=%s standard=%s",
+                        job.id,
+                        annotation["external_id"],
+                        annotation["standard"],
+                    )
                 if validated.annotations:
                     diff = context.get("diff")
                     if not isinstance(diff, str):
@@ -1477,6 +1589,10 @@ def _risk_cache_key(job: ReviewJob, source_commit: str) -> tuple:
         job.schema_version,
         job.description or "",
     )
+
+
+def _without_repositories(config: AppConfig) -> AppConfig:
+    return replace(config, bitbucket=replace(config.bitbucket, repositories=[]))
 
 
 def _seconds_until_next_poll(next_poll_at: float, now: float) -> float:

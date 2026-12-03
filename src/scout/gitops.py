@@ -21,6 +21,10 @@ from .review_plan import count_changed_lines
 
 LOG = logging.getLogger(__name__)
 DEFAULT_GIT_TIMEOUT_SECONDS = 600
+STANDARDS_DIR = ".scout/standards"
+MAX_STANDARDS = 20
+MAX_STANDARD_BYTES = 16384
+_STANDARD_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 
 
 def _review_comments(comments: List[Dict[str, object]]) -> List[Dict[str, object]]:
@@ -231,6 +235,7 @@ class GitManager:
             "files_path": str(context_dir / "files.txt"),
             "comments_path": str(context_dir / "comments.json"),
             "related_repositories": list(related_repositories or []),
+            "standards": self._write_standards(mirror, pr, merge_base, context_dir / "standards"),
         }
         if jira_tickets:
             context["jira_keys"] = [ticket["key"] for ticket in jira_tickets]
@@ -246,6 +251,50 @@ class GitManager:
         )
         self._make_readonly(worktree)
         return context
+
+    def _write_standards(
+        self, mirror: Path, pr: PullRequest, merge_base: str, standards_dir: Path,
+    ) -> List[Dict[str, str]]:
+        # Read the merge base, not the PR head: a PR must not change the policy that reviews it.
+        listing = self._git_capture(
+            ["-C", str(mirror), "ls-tree", "-l", "-z", merge_base, "--", STANDARDS_DIR + "/"]
+        )
+        entries = []
+        for entry in listing.split("\0"):
+            if entry:
+                meta, path = entry.split("\t", 1)
+                entries.append((path, meta.split()))
+        standards: List[Dict[str, str]] = []
+        for path, (mode, object_type, object_id, size) in sorted(entries):
+            name = path[len(STANDARDS_DIR) + 1:]
+            if object_type == "tree" or not name.endswith(".md"):
+                continue
+            standard_id = name[: -len(".md")]
+            if mode not in ("100644", "100755"):
+                reason = "not a regular file"
+            elif not _STANDARD_ID.fullmatch(standard_id):
+                reason = "name is not a simple name"
+            elif int(size) > MAX_STANDARD_BYTES:
+                reason = "larger than {} bytes".format(MAX_STANDARD_BYTES)
+            elif len(standards) >= MAX_STANDARDS:
+                reason = "more than {} standards".format(MAX_STANDARDS)
+            else:
+                blob = self._git_capture_bytes(["-C", str(mirror), "cat-file", "blob", object_id])
+                try:
+                    blob.decode("utf-8")
+                except UnicodeDecodeError:
+                    reason = "not UTF-8"
+                else:
+                    standards_dir.mkdir(parents=True, exist_ok=True)
+                    copy = standards_dir / name
+                    copy.write_bytes(blob)
+                    standards.append({"id": standard_id, "path": str(copy)})
+                    continue
+            LOG.warning(
+                "skipped repository standard repo=%s pr=%s commit=%s path=%s reason=%s",
+                pr.repo_slug, pr.pr_id, merge_base, path, reason,
+            )
+        return standards
 
     def remove_worktree(self, mirror: Path, worktree: Path) -> None:
         with self._mirror_lock(mirror):
@@ -277,6 +326,12 @@ class GitManager:
         result = self._run_git(args)
         if result.returncode != 0:
             raise GitError(result.stderr.strip() or "git command failed")
+        return result.stdout
+
+    def _git_capture_bytes(self, args: list) -> bytes:
+        result = self._run_git(args, binary=True)
+        if result.returncode != 0:
+            raise GitError(result.stderr.decode("utf-8", errors="replace").strip() or "git command failed")
         return result.stdout
 
     def _refresh_local_clone(self, clone_url: str) -> None:
@@ -315,16 +370,16 @@ class GitManager:
                 self._mirror_locks[lock_path] = lock
             return lock
 
-    def _run_git(self, args: list) -> subprocess.CompletedProcess:
+    def _run_git(self, args: list, binary: bool = False) -> subprocess.CompletedProcess:
+        decoding = {} if binary else {"text": True, "errors": "replace"}
         try:
             return subprocess.run(
                 ["git", "-c", "filter.lfs.smudge=", "-c", "filter.lfs.required=false"] + args,
                 env=self._env(),
-                text=True,
-                errors="replace",
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 timeout=self.git_timeout_seconds,
+                **decoding,
             )
         except subprocess.TimeoutExpired as exc:
             raise GitError(

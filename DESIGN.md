@@ -385,6 +385,47 @@ subagent_max_per_lens = 1
 # title = "Claude PR Review"
 ```
 
+### Adding Repositories at Runtime
+
+An operator can add a repository without a restart. `scout --add-repository`
+asks for the repository and its options on the terminal. It appends one
+`[[bitbucket.repositories]]` block to the config file and writes only the keys
+that are different from the defaults. It does not rewrite the rest of the
+file, so comments and layout stay the same. Before it replaces the file, it
+parses the complete new text with the normal config parser. Thus it never
+writes a config that the service cannot load. It replaces the file atomically
+(temporary file in the same directory, then rename) and keeps the mode and
+owner of the original file. The command does not contact Bitbucket or git.
+The command derives the slug and the default SSH clone URL from a Bitbucket URL
+in the same way as `scout-setup`. It refuses a slug that is already in the
+config and related repositories that are not in the config.
+
+At the start of each poll, the long-running service reads the config file and
+compares it with the last file that it examined. When the file changed:
+
+- If the file is not valid, the service keeps the current configuration and
+  logs one error. It does not try again until the file changes again.
+- Repositories with a new slug become pending. For each pending repository,
+  the service does the same steps as at startup: Bitbucket API validation,
+  clone URL validation, and the state database upsert. If a validation fails,
+  the service logs an error and tries again at the next poll. A pending
+  repository becomes active only when all of its related repositories are
+  active, because review jobs read related repositories from the active set.
+- All other differences (a changed or removed repository, or any other
+  section) need a restart. The service logs one warning that names the
+  repositories and sections, and does not apply them.
+
+Only additions apply at runtime because an addition does not change work that
+is in progress. A removed or changed repository can have queued jobs, running
+workers, inline rounds, and mirrors that use the old values. Changes to other
+sections can change provider runners, slots, and review identity. A restart
+gives a clear point for these changes.
+
+Review workers read the repository map and clone URLs without a lock. The poll
+thread builds new config objects and new maps, and then replaces the
+references. It does not change an object that a worker can read. `--once` does
+not read the file again.
+
 ## Secret Handling
 
 Secrets must not be stored in `config.toml`.
@@ -531,6 +572,10 @@ schema_version + provider
 Including target/base information matters because the same source commit can
 need a different review if the target branch moves.
 
+Related repositories and repository standards are review inputs, but they are
+not part of the review identity. A change to them does not start a new review
+of open PRs. An operator who wants new reviews bumps `review.policy_version`.
+
 The Jira tickets are not part of the review identity. A change to a ticket
 does not start a new review.
 
@@ -584,6 +629,7 @@ Scout should generate review context before invoking the provider:
 - JSON schema path or inline schema.
 - Existing PR comment bodies, author identities, parent IDs, timestamps, and
   inline locations from every API page.
+- Repository standards from the merge base (see Repository Standards).
 
 This context may be written into a temporary directory or a hidden worktree
 directory such as `.scout-review/`. The agent prompt should refer to these files.
@@ -908,6 +954,56 @@ mentioned only when needed to explain the impact of a changed line. Style-only
 comments should be dropped unless they create correctness, security, test,
 performance, maintainability, or compatibility risk.
 
+### Repository Standards
+
+The owners of a reviewed repository write their coding standards as Markdown
+files in `.scout/standards/` of that repository. One file is one standard. The
+standard id is the file name without `.md`. Only `.md` files directly in that
+directory count. There is no config key: the feature is active when the
+directory has files.
+
+Scout reads the standards from the merge base commit, which is on the target
+side, and not from the PR head. A PR must not be able to change, weaken, or add
+to the policy that reviews it. Scout reads the files from git objects in the
+mirror, not from the PR worktree, and writes copies to
+`.scout-review/standards/<id>.md` next to the diff and the other context files.
+The context manifest lists each id and the path of its copy. If the PR changes
+files in `.scout/standards/`, that change is an ordinary diff to review. The
+review still uses the merge-base versions.
+
+Scout reads the entries in sorted order, so the result is deterministic. It
+skips an entry with one log warning that names the file when:
+
+- The entry is not a regular file, for example a symlink.
+- The id is not a simple name: a letter or digit, then up to 63 letters,
+  digits, `.`, `_`, or `-`.
+- The file is larger than `MAX_STANDARD_BYTES` (16 KiB).
+- The file is not valid UTF-8.
+- Scout already loaded `MAX_STANDARDS` (20) standards.
+
+The prompt lists each id with the path of its copy. It tells the reviewers to
+read the standards before the review, that the standards are review policy from
+the repository owners at the target branch, and that each lens applies the
+standards that are relevant to it. A finding for a broken standard must be
+anchored to a changed line of the PR diff and must explain how the change breaks
+the standard. Code that the PR did not change is out of scope. Without
+standards, the prompt says so in one line.
+
+A finding for a broken standard sets the annotation field `standard` to the id.
+Other findings set it to null. Scout clears a `standard` value that is not the
+id of a standard loaded for this review and logs a warning. The finding stays,
+because the defect can be real even when the reference is wrong. This check
+runs before Scout saves the review, so publication and replay see only known
+ids.
+
+Every published form of a finding names the standard in the line
+`Standard: <id>`: the Code Insights annotation details, the inline comment, the
+outdated-revision PR comment, and the fallback PR comments. The line comes
+before the explanation, so truncation of a long finding cannot remove it. In
+inline comments the line is part of the comment body, not the footer. The
+inline selection compares it as published content, and the footer that
+identifies earlier Scout comments stays the same.
+
 ## Jira Ticket Context
 
 Reviewers find more defects when they know why a change is made. Scout can give
@@ -1114,6 +1210,7 @@ Example shape:
       "external_id": "finding-001",
       "annotation_type": "BUG",
       "finding_kind": "general",
+      "standard": null,
       "path": "src/example.py",
       "line": 123,
       "line_side": "NEW",
@@ -1134,6 +1231,7 @@ Recommended enums:
 - `recommendation`: `approve`, `request_changes`
 - `annotation_type`: `BUG`, `VULNERABILITY`, `CODE_SMELL`
 - `finding_kind`: `general`, `dead_code`, `duplicate_code`, `low_value_test`
+- `standard`: the id of a loaded repository standard, or `null`
 - `severity`: `CRITICAL`, `HIGH`, `MEDIUM`, `LOW`
 - `annotation.result`: `FAILED`
 - `line_side`: `NEW`, `OLD`
@@ -1149,6 +1247,10 @@ annotation details because Bitbucket annotations do not accept them directly.
 `finding_kind` classifies the finding for Scout's publishing rules and is not
 sent to the Bitbucket annotation API. Bundled provider schemas require it;
 runtime validation also accepts older outputs without it as general findings.
+`standard` follows the same rule: bundled schemas require it as a string or
+`null`, and runtime validation accepts outputs without it. Strict structured
+output cannot list the ids of one review, so the schema does not enumerate them;
+Scout checks the ids after validation.
 
 The v1 schema is stored at `/etc/scout/review.schema.json`. It requires a final
 recommendation and maps deterministically to the Bitbucket report result:
@@ -1202,6 +1304,7 @@ Initial schema outline:
           "external_id",
           "annotation_type",
           "finding_kind",
+          "standard",
           "path",
           "line",
           "line_side",
@@ -1217,6 +1320,7 @@ Initial schema outline:
           "external_id": { "type": "string", "minLength": 1 },
           "annotation_type": { "type": "string", "enum": ["BUG", "VULNERABILITY", "CODE_SMELL"] },
           "finding_kind": { "type": "string", "enum": ["general", "dead_code", "duplicate_code", "low_value_test"] },
+          "standard": { "type": ["string", "null"] },
           "path": { "type": "string", "minLength": 1 },
           "line": { "type": "integer", "minimum": 1 },
           "line_side": { "type": "string", "enum": ["NEW", "OLD"] },
