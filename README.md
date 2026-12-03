@@ -24,6 +24,7 @@ Behavior, invariants, and rationale live in [DESIGN.md](DESIGN.md).
 - [Setup](#setup)
 - [Configuration](#configuration)
 - [Output modes](#output-modes)
+- [Feature council](#feature-council)
 - [Operations](#operations)
 - [Development](#development)
 
@@ -295,6 +296,90 @@ scope.
 Matching and recovery rules are covered in
 [docs/multi-provider-inline-review-design.md](docs/multi-provider-inline-review-design.md).
 
+## Feature council
+
+The feature council is a group of AI agents, one for each provider in
+`agents.providers`. It judges only two questions about a PR:
+
+1. Does the PR solve the right problem?
+2. Does it solve the problem in the right way?
+
+The council uses the Jira tickets of the PR to know why the change is
+necessary. It does not do a line-level code review and it does not make
+annotations. It does not see the findings of the code review. The result is
+advice only: it does not block the merge and it does not change Code Insights
+reports or review recommendations.
+
+```toml
+[jira]                        # required: the council needs the tickets
+base_url = "https://example.atlassian.net"
+
+[council]
+enabled = true                # default false
+max_rebuttal_rounds = 1       # 0 to 3
+timeout_seconds = 1800        # for each member and chair call
+chair = "codex"               # a provider in agents.providers; default the first one
+
+[council.claude]              # optional; defaults come from [agents.claude]
+model = "claude-opus-5-5"
+effort = "medium"
+
+[[bitbucket.repositories]]
+slug = "app"
+clone_url = "git@bitbucket.org:my-workspace/app.git"
+council_on_draft_pull_requests = true   # drafts get the council; default false
+```
+
+How a run works:
+
+1. Each member reads the tickets, the diff, and the read-only worktree of the
+   PR, with the related repositories. It gives an independent verdict: its
+   understanding of the intent, `yes`, `concern`, or `no` for each question
+   with reasons, and questions for the author.
+2. If the members do not agree, each member gets the latest verdicts of the
+   others in a rebuttal round. It accepts points or argues back. The debate
+   stops when all members give the same two verdict values, when it reaches
+   `max_rebuttal_rounds`, or when only one member is left.
+3. The chair writes one PR comment to the author from the final verdicts. If
+   the chair is in cooldown or fails, Scout writes the comment from a fixed
+   template. Scout always adds the verdict of each member, the names of missing
+   members, and a footer that says that the comment is advice and how to ask
+   for a new run. When only one member gave a verdict, the comment says that it
+   is one opinion.
+
+Triggers:
+
+- **Initial run:** one run for each PR that Bitbucket created after the
+  council was first enabled. Scout records that time in the state database
+  the first time it starts with the council enabled. Older open PRs get a run
+  only on request.
+- **Request:** a PR comment with `@scout council` starts a new run, in both
+  output modes. Scout ignores the request while a run for that PR is active.
+- **Drafts:** with `council_on_draft_pull_requests`, draft PRs get the
+  council also when the review ignores drafts. The review starts when the PR
+  is ready, and the council does not run again then.
+
+If Scout finds no Jira key, or cannot read any of the tickets, it posts one
+short comment that says so and the council does not run. If Jira is not
+available, Scout tries again at later polls and then treats the tickets as
+not readable. Scout reads the tickets one time when it creates the run and
+uses that copy for all rounds and restarts.
+
+With the council enabled, Scout must know its own Bitbucket identity at
+startup in both output modes (`bitbucket.bot_account_id` or `GET /user`).
+In report mode, Scout then also reads the PR comments at each poll to find
+`@scout council` requests.
+
+**Cost:** for each run, members × (1 + rebuttal rounds) calls, plus one chair
+call. With two members and one rebuttal round, a run costs at most five calls.
+`scout --usage-summary` shows council calls with the kind `council_member` or
+`council_chair`, apart from review calls.
+
+> [!WARNING]
+> The council sends the ticket text, the PR text, and the repository content to
+> every member provider. Excerpts can show up in the council comment. Scout
+> removes `@` mentions from the model text before it posts the comment.
+
 ## Operations
 
 ### Upgrading
@@ -320,7 +405,7 @@ reviews. You don't need to run `scout-setup` again.
 | `scout --check-config` | Validate config without contacting Bitbucket or providers |
 | `scout --once` | Run a single poll/review pass |
 | `scout --usage-summary [--repo R] [--pr N]` | Summarize provider token and cost usage |
-| `scout --list-unresolved-publications` | List inline comments whose delivery is uncertain |
+| `scout --list-unresolved-publications` | List inline comments whose delivery is uncertain, and council runs in `publication_failed` |
 | `scout --retry-publication ROUND_ID` | Retry delivery without rerunning providers |
 | `scout --resolve-publication ID --expected-version V --outcome published --comment-id N` | Record that a comment did post |
 | `scout --resolve-publication ID --expected-version V --outcome absent` | Record that a comment did not post |

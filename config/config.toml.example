@@ -40,6 +40,8 @@ clone_url = "git@bitbucket.org:my-workspace/repo-a.git"
 # ignored_target_branches = ["^release/"]
 # Optional: skip PRs marked as draft.
 # ignore_draft_pull_requests = true
+# Optional: give draft PRs the feature council, also when the review ignores drafts.
+# council_on_draft_pull_requests = true
 
 [[bitbucket.repositories]]
 slug = "repo-b"
@@ -75,6 +77,20 @@ clone_url = "git@bitbucket.org:my-workspace/repo-b.git"
 # api_base_url = "https://api.atlassian.com/ex/jira/<cloud-id>"
 # email_credential = "jira_email"
 # api_token_credential = "jira_api_token"
+
+# Optional feature council. It needs [jira]. One member for each provider in
+# agents.providers judges if the PR solves the right problem in the right way,
+# and Scout posts one advice comment for each run. Cost for each run: members x
+# (1 + rebuttal rounds) calls, plus one chair call.
+# [council]
+# enabled = true
+# max_rebuttal_rounds = 1
+# timeout_seconds = 1800
+# chair = "codex"
+# Optional member settings; defaults come from [agents.<provider>].
+# [council.codex]
+# model = "gpt-6.1-sol"
+# effort = "medium"
 
 [polling]
 enabled = true
