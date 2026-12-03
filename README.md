@@ -133,6 +133,43 @@ context_ref = "master"                     # defaults to the remote default bran
 > `review.policy_version` after you change them if open PRs should be reviewed
 > again.
 
+### Jira ticket context
+
+```toml
+[jira]
+base_url = "https://example.atlassian.net"   # Jira Cloud site, no path
+email_credential = "jira_email"              # systemd credential names
+api_token_credential = "jira_api_token"
+```
+
+When this section is set, Scout finds a Jira key such as `ABC-123` in the PR
+source branch name. If the branch has no key, Scout looks in the PR title. Scout
+uses the first match. A key is an upper-case word: `abc-123` is not a key.
+Scout ignores encoding and hash names such as `UTF-8` and `SHA-256`.
+
+Scout reads the ticket summary, description, type, status, parent, directly
+linked issues, and newest comments. It gives them to the reviewers as context
+about the intent of the change. Scout limits the number of linked issues and
+comments, and the size of each text. If Jira is not available or the ticket is
+not found, Scout logs a warning and runs the review without the ticket. A change
+to the ticket does not start a new review. Without a `[jira]` section, Scout
+does not contact Jira.
+
+Scout uses HTTP Basic authentication with the email and API token of a Jira
+account that can read the tickets. Add the credentials with a drop-in:
+
+```ini
+[Service]
+LoadCredential=jira_email:/etc/scout/secrets/jira_email
+LoadCredential=jira_api_token:/etc/scout/secrets/jira_api_token
+```
+
+> [!WARNING]
+> Scout sends the ticket text to the AI provider. This includes comments,
+> the parent, and linked issues. Excerpts can show up in PR comments. The PR
+> author chooses the key, so only configure Jira if everyone who can read the
+> PRs may see every ticket that the Jira account can read.
+
 ### Providers
 
 ```toml

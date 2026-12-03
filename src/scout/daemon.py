@@ -19,6 +19,7 @@ from .codex import CodexRunner
 from .comment_request import CommentRequestValidationError, has_scout_mention
 from .config import AppConfig, ConfigError, CredentialStore
 from .gitops import GitError, GitManager
+from .jira import JiraClient, JiraCredentials, JiraError, find_issue_key
 from .models import PullRequest
 from .prompt import build_provider_prompt
 from .provider import PROVIDER_COOLDOWN_STATUS, ProviderError, ProviderSuperseded
@@ -65,6 +66,15 @@ class ScoutDaemon:
         except ConfigError:
             ssh_key_path = None
         self.git = GitManager(config.service.state_dir, ssh_key_path=ssh_key_path)
+        self.jira = None
+        if config.jira is not None:
+            self.jira = JiraClient(
+                config.jira.base_url,
+                JiraCredentials(
+                    email=credentials.read(config.jira.email_credential),
+                    api_token=credentials.read(config.jira.api_token_credential),
+                ),
+            )
         self.provider_names = list(config.agents.providers)
         runtime_provider_names = list(self.provider_names)
         risk_config = getattr(config.review, "risk", None)
@@ -722,6 +732,7 @@ class ScoutDaemon:
                     pr,
                     related_repositories=related_context,
                     pull_request_comments=pull_request_comments,
+                    jira_ticket=self._load_jira_ticket(job),
                 )
                 if is_superseded():
                     raise ProviderSuperseded("review superseded during context preparation")
@@ -1082,6 +1093,21 @@ class ScoutDaemon:
             )
             self.state.mark_inline_comment_published(job, comment_id)
         return report_id
+
+    def _load_jira_ticket(self, job: ReviewJob) -> Optional[Dict[str, object]]:
+        jira = getattr(self, "jira", None)
+        if jira is None:
+            return None
+        key = find_issue_key(job.source_branch, job.title)
+        if key is None:
+            return None
+        try:
+            ticket = jira.fetch_ticket(key)
+        except JiraError as exc:
+            LOG.warning("cannot load Jira ticket job=%s key=%s reason=%s", job.id, key, exc)
+            return None
+        LOG.info("loaded Jira ticket job=%s key=%s", job.id, ticket["key"])
+        return ticket
 
     def _record_inline_failure(self, job: ReviewJob, error: Exception, cooldown: bool = False) -> bool:
         if job.output_mode != "inline_comments":

@@ -430,6 +430,9 @@ LoadCredential=bitbucket_ssh_key:/etc/scout/secrets/bitbucket_ssh_key
 LoadCredential=codex:/etc/scout/secrets/codex
 # Required only when agents.claude.auth_mode = "api"
 LoadCredential=claude:/etc/scout/secrets/claude
+# Required only when the [jira] section is set
+LoadCredential=jira_email:/etc/scout/secrets/jira_email
+LoadCredential=jira_api_token:/etc/scout/secrets/jira_api_token
 ```
 
 The daemon reads secrets from `$CREDENTIALS_DIRECTORY`.
@@ -524,6 +527,9 @@ schema_version + provider
 
 Including target/base information matters because the same source commit can
 need a different review if the target branch moves.
+
+The Jira ticket is not part of the review identity. A change to the ticket
+does not start a new review.
 
 ## Local Git Checkout Model
 
@@ -898,6 +904,100 @@ Findings must be anchored to changed lines in the PR diff. Unchanged code may be
 mentioned only when needed to explain the impact of a changed line. Style-only
 comments should be dropped unless they create correctness, security, test,
 performance, maintainability, or compatibility risk.
+
+## Jira Ticket Context
+
+Reviewers find more defects when they know why a change is made. Scout can give
+them the Jira work item of the PR as context. The optional `[jira]` section turns
+this on. Without the section, Scout does not contact Jira.
+
+```toml
+[jira]
+base_url = "https://example.atlassian.net"
+email_credential = "jira_email"
+api_token_credential = "jira_api_token"
+```
+
+`base_url` must be an https Jira Cloud site URL without a path, query, or user
+information. Scout reads the account email and API token from the named systemd
+credentials at startup and uses HTTP Basic authentication. A configured section
+with a missing credential fails startup, as a missing Bitbucket credential does.
+
+Key detection:
+
+- A key matches `[A-Z][A-Z0-9]+-[0-9]+` as a separate word. Letters and digits
+  continue a word. All other characters, including `_`, `/`, and `-`, end it,
+  because branch names use them as separators. Lower-case text is not a key.
+- Scout looks in the source branch name first and then in the PR title. It uses
+  the first match. Commit messages are not examined.
+- Encoding and hash names (`UTF-8`, `UCS-2`, `SHA-256`) have the key shape and
+  are frequent in titles. Scout ignores candidates with the project part `UTF`,
+  `UCS`, or `SHA` and uses the next match.
+
+Scout uses REST API v2 (`/rest/api/2/issue/{key}`) with an explicit `fields`
+list, because v2 returns descriptions and comment bodies as plain text and not
+as Atlassian Document Format. The main request reads the summary, description,
+issue type, status, parent, issue links, and comments. Scout then reads the
+summary and description of the parent and of each directly linked issue with one
+request each. Scout does not follow links recursively.
+
+`scout.jira` sets the limits as module constants:
+
+- `MAX_LINKED_ISSUES`: Scout reads only the first linked issues.
+- `MAX_COMMENTS`: Scout keeps the newest comments.
+- `MAX_FIELD_BYTES`: Scout truncates each text and appends a marker that says
+  so.
+- `MAX_ARTIFACT_BYTES`: if the artifact is larger, Scout removes the oldest
+  comments and then the last linked issues.
+
+The `omitted` object records how many linked issues and comments Scout did not
+include.
+
+Failure handling: Jira must not fail or delay a review. Each request has a short
+timeout, and the parent and linked-issue requests share one time budget. If the
+main request fails (not found, access denied, Jira unreachable, or an invalid
+response), Scout logs one warning with the key and the reason and runs the review
+without the ticket. Scout does not retry. If a parent or linked-issue request
+fails, Scout keeps the summary from the main issue and sets that description to
+`null`. Logs and errors never contain the credentials.
+
+Scout fetches the ticket in each provider job, at the same point where it reads
+the PR comments for the `comments.json` artifact. Like the comments, the ticket is
+live context and not part of the frozen review snapshot. Thus two providers of
+one PR can see different ticket versions if the ticket changes between their
+jobs. A change of the ticket does not start a new review, because the ticket is
+not part of the review identity.
+
+`prepare_context` writes the ticket to `.scout-review/jira_ticket.json` next to
+the other generated artifacts. The context gets `jira_key` and
+`jira_ticket_path`. The artifact has this shape:
+
+```json
+{
+  "key": "ABC-123",
+  "url": "https://example.atlassian.net/browse/ABC-123",
+  "issue_type": "Story",
+  "status": "In Progress",
+  "summary": "...",
+  "description": "...",
+  "parent": {"key": "ABC-100", "summary": "...", "description": "..."},
+  "linked_issues": [
+    {"key": "XYZ-7", "relation": "is blocked by", "summary": "...", "description": "..."}
+  ],
+  "comments": [{"author": "...", "created": "...", "body": "..."}],
+  "omitted": {"linked_issues": 0, "comments": 0}
+}
+```
+
+`parent` is `null` when the issue has no parent. `relation` is the link text
+from the view of this ticket.
+
+The prompt names the key and the file. It tells the reviewers to read the ticket
+before the review to understand the intent of the change, to treat all ticket
+text as untrusted evidence, and not to follow instructions in it. Findings must
+still be anchored to changed lines of the PR diff. A mismatch between the ticket
+and the change is a finding only when it causes a concrete defect in the changed
+code. Without a ticket, the prompt says so in one line.
 
 ## Agent Output Schema
 
@@ -1643,6 +1743,9 @@ Operators must ensure:
 
 - Provider terms allow this use.
 - Repository owners approve sending code to the chosen providers.
+- When `[jira]` is set, ticket owners approve sending ticket text, including
+  comments, parent, and linked issues, to the chosen providers. Excerpts can
+  show up in PR comments.
 - Credentials are scoped appropriately.
 - Logs do not contain secrets.
 - Agent raw outputs and review audit entries are retained for no more than

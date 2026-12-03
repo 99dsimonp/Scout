@@ -5,6 +5,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 import re
 from typing import Any, Dict, List, Optional
+from urllib.parse import urlsplit
 
 try:  # Python 3.11+
     import tomllib  # type: ignore
@@ -196,6 +197,13 @@ class CommentsConfig:
 
 
 @dataclass(frozen=True)
+class JiraConfig:
+    base_url: str
+    email_credential: str
+    api_token_credential: str
+
+
+@dataclass(frozen=True)
 class AppConfig:
     service: ServiceConfig
     bitbucket: BitbucketConfig
@@ -205,6 +213,7 @@ class AppConfig:
     agents: AgentsConfig
     reports: ReportsConfig
     comments: CommentsConfig
+    jira: Optional[JiraConfig] = None
 
 
 def load_config(path: str) -> AppConfig:
@@ -507,6 +516,7 @@ def parse_config(raw: Dict[str, Any]) -> AppConfig:
             critical_enabled=bool(comments.get("critical_enabled", True)),
             severities=comment_severities,
         ),
+        jira=_parse_jira_config(raw.get("jira")),
     )
 
 
@@ -731,6 +741,44 @@ def _parse_deduplication_config(
         max_input_findings=_positive_int(section.get("max_input_findings", 200), "review.deduplication.max_input_findings"),
         max_input_bytes=_positive_int(section.get("max_input_bytes", 200000), "review.deduplication.max_input_bytes"),
     )
+
+
+def _parse_jira_config(section: Any) -> Optional[JiraConfig]:
+    if section is None:
+        return None
+    if not isinstance(section, dict):
+        raise ConfigError("jira must be a table")
+    base_url = _required_str(section, "base_url", "jira")
+    error = ConfigError(
+        "jira.base_url must be an https site URL without a path, for example https://example.atlassian.net"
+    )
+    try:
+        parts = urlsplit(base_url)
+    except ValueError as exc:
+        raise error from exc
+    if (
+        parts.scheme != "https"
+        or not parts.hostname
+        or parts.username is not None
+        or parts.password is not None
+        or parts.path not in ("", "/")
+        or parts.query
+        or parts.fragment
+    ):
+        raise error
+    return JiraConfig(
+        base_url=base_url.rstrip("/"),
+        email_credential=_credential_name(section.get("email_credential", "jira_email"), "jira.email_credential"),
+        api_token_credential=_credential_name(
+            section.get("api_token_credential", "jira_api_token"), "jira.api_token_credential"
+        ),
+    )
+
+
+def _credential_name(value: Any, label: str) -> str:
+    if not isinstance(value, str) or not value or "/" in value:
+        raise ConfigError("{} must be a systemd credential name".format(label))
+    return value
 
 
 def _bot_account_id(value: Any) -> Optional[str]:
