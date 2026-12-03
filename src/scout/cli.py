@@ -74,7 +74,9 @@ def main(argv=None) -> int:
         state = StateStore(config.service.state_db)
         state.initialize()
         if args.list_unresolved_publications:
-            print(json.dumps(state.inline.list_unresolved_publications(), indent=2, sort_keys=True))
+            unresolved = state.inline.list_unresolved_publications()
+            unresolved["council_runs"] = state.council.list_publication_failed()
+            print(json.dumps(unresolved, indent=2, sort_keys=True))
             return 0
         if args.resolve_publication:
             changed = state.inline.resolve_publication(args.resolve_publication, args.expected_version, args.outcome, comment_id=args.comment_id)

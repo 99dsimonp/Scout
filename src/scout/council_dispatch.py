@@ -3,10 +3,24 @@ from __future__ import annotations
 
 import logging
 import threading
+import time
+from datetime import datetime
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
-from .council import build_member_prompt, validate_verdict, verdict_schema_json
+from .bitbucket import BitbucketError
+from .council import (
+    build_chair_prompt,
+    build_member_prompt,
+    chair_schema_json,
+    outcome_kind,
+    render_comment,
+    render_no_ticket,
+    validate_chair_comment,
+    validate_verdict,
+    verdict_schema_json,
+)
+from .inline_publisher import author_ids
 from .models import PullRequest
 from .provider import PROVIDER_COOLDOWN_STATUS, ProviderError, ProviderSuperseded, read_text
 from .state import utcnow
@@ -38,6 +52,8 @@ class CouncilDispatch:
         self.state.expire_recovery()
 
     def schedule(self, pool, futures) -> bool:
+        if self.schedule_publication(pool, futures):
+            return True
         active = {item.get("council_turn") for item in futures.values() if isinstance(item, dict)}
         for turn in self.state.runnable_turns():
             key = (turn["run_id"], turn["round"], turn["provider"])
@@ -63,6 +79,189 @@ class CouncilDispatch:
                 if not dispatched:
                     self.daemon._release_provider_slot(provider)
         return False
+
+    def schedule_publication(self, pool, futures) -> bool:
+        active = {item.get("council_run") for item in futures.values() if isinstance(item, dict)}
+        for run in self.state.publishable_runs():
+            if run["id"] in active:
+                continue
+            chair = None
+            if run["final_body"] is None and run["final_kind"] != "no_ticket" and self._chair_usable(run["chair"]):
+                # A busy chair is a healthy wait; a chair in cooldown gets the template at once.
+                if not self.daemon._acquire_provider_slot(run["chair"], blocking=False):
+                    continue
+                chair = run["chair"]
+            dispatched = False
+            try:
+                claimed = self.state.claim_publication(run["id"], self.lease_seconds())
+                if claimed is None:
+                    continue
+                future = pool.submit(self.run_publication, claimed, chair)
+                futures[future] = {"id": None, "provider": chair or "", "council_run": run["id"],
+                                   "pr": (run["workspace"], run["repo_slug"], run["pr_id"])}
+                dispatched = True
+                return True
+            finally:
+                if chair and not dispatched:
+                    self.daemon._release_provider_slot(chair)
+        return False
+
+    def _chair_usable(self, chair: str) -> bool:
+        return (chair in self.daemon.providers and chair in self.config.council.members
+                and self.daemon.state.get_active_provider_cooldown(chair) is None)
+
+    def run_publication(self, run: dict, chair: Optional[str]) -> None:
+        """Save the final text once, then deliver it through the run's publication intent."""
+        token = run["lease_token"]
+        lease_seconds = self.lease_seconds()
+        stop, lost = threading.Event(), threading.Event()
+
+        def check():
+            if lost.is_set() or not self.state.renew_publication(run["id"], token, lease_seconds):
+                lost.set()
+                raise ProviderSuperseded("council publication lease lost")
+
+        def heartbeat():
+            while not stop.wait(min(30, lease_seconds / 3)):
+                if not self.state.renew_publication(run["id"], token, lease_seconds):
+                    lost.set()
+                    return
+
+        heartbeat_thread = threading.Thread(target=heartbeat, name="council-publication-{}".format(run["id"][:12]), daemon=True)
+        heartbeat_thread.start()
+        try:
+            if run["final_body"] is None:
+                if not self._eligible(run):
+                    return
+                try:
+                    kind, body = self._compose(run, chair, lost)
+                finally:
+                    if chair:
+                        self.daemon._release_provider_slot(chair)
+                        chair = None
+                check()
+                if not self.state.save_final(run["id"], token, kind, body):
+                    self.state.release_publication(run["id"], token)
+                    return
+                run = self.state.get_run(run["id"])
+            self._deliver(run, token, check)
+        except ProviderSuperseded as exc:
+            LOG.info("council publication stopped run=%s reason=%s", run["id"], exc)
+        except Exception as exc:
+            LOG.warning("council publication failed run=%s error=%s", run["id"], exc)
+            self.state.release_publication(run["id"], token, self.config.queue.publication_retry_backoff_seconds, str(exc))
+        finally:
+            if chair:
+                self.daemon._release_provider_slot(chair)
+            stop.set()
+            heartbeat_thread.join()
+
+    def _eligible(self, run: dict) -> bool:
+        pr = self.daemon.bitbucket.get_pull_request(run["repo_slug"], run["pr_id"])
+        if self.daemon._council_pr_eligible(pr):
+            return True
+        LOG.info("council run cancelled because the PR is not eligible run=%s pr=%s", run["id"], run["pr_id"])
+        self.state.cancel_run(run["id"], "PR is no longer eligible")
+        return False
+
+    def _compose(self, run: dict, chair: Optional[str], lost: threading.Event) -> Tuple[str, str]:
+        if run["final_kind"] == "no_ticket":
+            return "no_ticket", render_no_ticket(run["members"], run["omitted_keys"], run["marker"])
+        latest = self.state.latest_verdicts(run["id"])
+        kind = outcome_kind({name: item[1] for name, item in latest.items()})
+        chair_text = None
+        if chair:
+            try:
+                chair_text = self._chair_text(run, chair, kind, latest, lost)
+            except ProviderSuperseded:
+                raise
+            except Exception as exc:
+                LOG.warning("council chair failed; Scout uses the template run=%s chair=%s error=%s", run["id"], chair, exc)
+                cooldown = getattr(exc, "cooldown_seconds", None) if isinstance(exc, ProviderError) else None
+                if cooldown:
+                    self.daemon.state.mark_provider_cooldown(chair, str(exc), cooldown,
+                                                             exc.provider_status or PROVIDER_COOLDOWN_STATUS)
+        return kind, render_comment(kind, run["members"], latest, run["current_round"], run["jira_keys"],
+                                    run["omitted_keys"], run["marker"], chair_text=chair_text)
+
+    def _chair_text(self, run: dict, chair: str, kind: str, latest: dict, lost: threading.Event) -> str:
+        member = self.config.council.members[chair]
+        run_dir = str(Path(self.config.service.state_dir) / "runs" / "council" / run["id"] / "chair")
+        file_prefix = "{}-chair".format(chair)
+        try:
+            result = self.daemon.providers[chair].run_structured(
+                worktree=None, prompt=build_chair_prompt(kind, {name: item[1] for name, item in latest.items()}),
+                schema_json=chair_schema_json(), model=member.model, effort=member.effort,
+                timeout_seconds=self.config.council.timeout_seconds, run_dir=run_dir,
+                is_superseded=lost.is_set, file_prefix=file_prefix,
+            )
+        except Exception as exc:
+            if Path(run_dir).exists():
+                self.log_usage(run, chair, "council_chair", run_dir, file_prefix, "failed", None, error=str(exc))
+            raise
+        self.log_usage(run, chair, "council_chair", run_dir, file_prefix, "provider_completed", result.usage)
+        return validate_chair_comment(result.final_message)
+
+    def _deliver(self, run: dict, token: str, check) -> None:
+        queue = self.config.queue
+        if run["post_status"] in ("sending", "unknown"):
+            if run["post_status"] == "sending":
+                # This worker holds the lease, so no local POST is in flight.
+                self.state.mark_post_unknown(run["id"], "POST outcome unknown after an interruption")
+            lookup_started_at = time.time()
+            comments = self.daemon.bitbucket.list_pull_request_comments(run["repo_slug"], run["pr_id"], before_request=check)
+            trusted = self.daemon._own_identities()
+            matches = sorted((c for c in comments if run["marker"] in (c.get("content") or {}).get("raw", "")
+                              and author_ids(c) & trusted), key=lambda c: c["id"])
+            if matches:
+                if len(matches) > 1:
+                    LOG.error("council run %s has several remote comments %s", run["id"], [c["id"] for c in matches])
+                ids = author_ids(matches[0])
+                self.state.mark_published(run["id"], matches[0]["id"], sorted(ids)[0],
+                                          "multiple_remote_comments" if len(matches) > 1 else None)
+                return
+            # Earlier pages can miss a POST even when the lookup ends after the
+            # settle time; only a lookup that began after it permits a resend.
+            last_post = datetime.fromisoformat(run["last_post_at"]).timestamp() if run["last_post_at"] else 0
+            if lookup_started_at - last_post < queue.publication_settle_seconds:
+                self.state.release_publication(run["id"], token, queue.publication_settle_seconds)
+                return
+            if run["post_attempts"] >= queue.publication_max_attempts:
+                self.state.publication_failed(run["id"], token, "POST outcome unknown after the last attempt")
+                return
+            LOG.warning("best-effort resend of council run %s after a complete negative lookup; "
+                        "a delayed original POST can give a duplicate", run["id"])
+            if not self.state.post_ready_after_lookup(run["id"], token):
+                return
+            run = self.state.get_run(run["id"])
+        if run["post_status"] != "ready":
+            self.state.release_publication(run["id"], token)
+            return
+        if not self._eligible(run):
+            return
+        if run["post_attempts"] >= queue.publication_max_attempts:
+            self.state.publication_failed(run["id"], token, "publication attempts exhausted")
+            return
+        check()
+        if not self.state.mark_sending(run["id"], token):
+            return
+        try:
+            response = self.daemon.bitbucket.publish_pull_request_comment(
+                run["repo_slug"], run["pr_id"], run["final_body"], before_request=check)
+            if not response or not isinstance(response.get("id"), int):
+                raise BitbucketError("Comment POST response missing created comment ID", retryable=True)
+        except Exception as exc:
+            self.state.mark_post_unknown(run["id"], str(exc))
+            LOG.warning("council run %s has an unknown POST outcome: %s", run["id"], exc)
+            self.state.release_publication(run["id"], token, queue.publication_settle_seconds)
+            return
+        identities = author_ids(response)
+        mismatch = not identities & self.daemon._current_identities()
+        self.state.mark_published(run["id"], response["id"], sorted(identities)[0] if identities else None,
+                                  "post_author_mismatch" if mismatch else None)
+        if mismatch:
+            LOG.error("council comment %s was created by an unexpected author", response["id"])
+        LOG.info("council comment published run=%s pr=%s comment=%s", run["id"], run["pr_id"], response["id"])
 
     def run_turn(self, run: dict, round_: int, provider: str, token: str) -> None:
         """Run one member turn. The caller reserved the provider slot; this task releases it."""

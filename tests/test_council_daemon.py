@@ -2,9 +2,11 @@ import json
 import tempfile
 import unittest
 from concurrent.futures import Future
+from dataclasses import replace
 from pathlib import Path
 
-from scout.config import parse_config
+from scout.bitbucket import BitbucketError
+from scout.config import ConfigError, parse_config
 from scout.daemon import ScoutDaemon
 from scout.gitops import GitError
 from scout.models import PullRequest
@@ -127,6 +129,16 @@ class CouncilDaemonCase(unittest.TestCase):
         daemon.bitbucket = CouncilBitbucket()
         daemon.jira = FakeJira()
         self.daemon = daemon
+        daemon._initialize_identity()
+
+    def drive(self):
+        while self.daemon._council_dispatch().schedule(SyncPool(), {}):
+            pass
+
+    def age_last_post(self, run_id):
+        with self.daemon.state.connect() as conn:
+            conn.execute("update council_runs set last_post_at='2000-01-01T00:00:00+00:00',retry_after=null where id=?",
+                         (run_id,))
 
     def create_run(self, members=("codex", "claude")):
         pr = self.daemon.bitbucket.prs[0]
@@ -176,8 +188,101 @@ class CouncilDispatchTests(CouncilDaemonCase):
         run = self.council_run(run["id"])
         statuses = {t["provider"]: t["status"] for t in run["turns"]}
         self.assertEqual(statuses, {"codex": "succeeded", "claude": "failed"})
-        self.assertEqual(run["status"], "ready_to_publish")
+        self.assertEqual(run["final_kind"], "single")
         self.assertIsNotNone(daemon.state.get_active_provider_cooldown("claude"))
+
+
+
+class LostPostBitbucket(CouncilBitbucket):
+    """A POST that fails before Bitbucket creates the comment."""
+    def __init__(self):
+        super().__init__()
+        self.refuse = False
+
+    def publish_pull_request_comment(self, repo, pr, content, before_request=None):
+        if self.refuse:
+            raise BitbucketError("connection reset", retryable=True)
+        return super().publish_pull_request_comment(repo, pr, content, before_request)
+
+
+class CouncilPublicationTests(CouncilDaemonCase):
+    def test_agreement_posts_one_confirmation_with_marker(self):
+        run = self.create_run()
+        self.drive()
+        run = self.council_run(run["id"])
+        self.assertEqual((run["status"], run["final_kind"]), ("completed", "agreement"))
+        self.assertEqual(len(self.daemon.bitbucket.posts), 1)
+        post = self.daemon.bitbucket.posts[0]
+        self.assertIn("The council agrees", post)
+        self.assertIn("The chair text.", post)
+        self.assertTrue(post.endswith(run["marker"]))
+        self.assertEqual(run["comment_id"], "1")
+
+    def test_crash_between_post_and_state_write_gives_no_second_comment(self):
+        run = self.create_run()
+        self.daemon.bitbucket.fail = True  # Bitbucket creates the comment; the response is lost.
+        self.drive()
+        self.assertEqual(self.council_run(run["id"])["post_status"], "unknown")
+        self.daemon.bitbucket.fail = False
+        self.daemon.state.recover_abandoned_jobs()
+        self.age_last_post(run["id"])
+        self.drive()
+        run = self.council_run(run["id"])
+        self.assertEqual((run["status"], run["post_status"]), ("completed", "published"))
+        self.assertEqual(len(self.daemon.bitbucket.posts), 1)
+
+    def test_no_resend_before_the_settle_time(self):
+        self.daemon.bitbucket = LostPostBitbucket()
+        self.daemon.bitbucket.refuse = True
+        run = self.create_run()
+        self.drive()
+        self.daemon.bitbucket.refuse = False
+        with self.daemon.state.connect() as conn:
+            conn.execute("update council_runs set retry_after=null where id=?", (run["id"],))
+        self.drive()
+        self.assertEqual(self.daemon.bitbucket.posts, [])
+        self.assertEqual(self.council_run(run["id"])["post_status"], "unknown")
+        self.age_last_post(run["id"])
+        self.drive()
+        self.assertEqual(len(self.daemon.bitbucket.posts), 1)
+        self.assertEqual(self.council_run(run["id"])["status"], "completed")
+
+    def test_chair_failure_uses_template_and_saved_text_survives_retry(self):
+        self.daemon.bitbucket = LostPostBitbucket()
+        self.daemon.bitbucket.refuse = True
+        self.daemon.providers["codex"].chair = ProviderError("chair down")
+        run = self.create_run()
+        self.drive()
+        saved = self.council_run(run["id"])["final_body"]
+        self.assertIn("Intent, as Codex understands it", saved)
+        self.daemon.providers["codex"].chair = "A different chair text."
+        self.daemon.bitbucket.refuse = False
+        self.age_last_post(run["id"])
+        self.drive()
+        self.assertEqual(self.daemon.bitbucket.posts, [saved])
+
+    def test_split_after_cap_shows_each_member(self):
+        self.daemon.providers["claude"].verdicts = [verdict(way="no"), verdict(way="no")]
+        run = self.create_run()
+        self.drive()
+        run = self.council_run(run["id"])
+        self.assertEqual((run["final_kind"], run["current_round"]), ("split", 1))
+        self.assertIn("- Claude: right problem: yes, right way: no", self.daemon.bitbucket.posts[0])
+
+    def test_round_zero_failure_names_missing_member(self):
+        self.daemon.providers["claude"].error = ProviderError("broken", retryable=False)
+        self.create_run()
+        self.drive()
+        post = self.daemon.bitbucket.posts[0]
+        self.assertIn("one opinion from Codex", post)
+        self.assertIn("Claude did not give a verdict", post)
+
+    def test_council_needs_own_identity_in_report_mode(self):
+        daemon = self.daemon
+        daemon.config = replace(daemon.config, bitbucket=replace(daemon.config.bitbucket, bot_account_id=None))
+        daemon.bitbucket.current_user = lambda: (_ for _ in ()).throw(BitbucketError("forbidden"))
+        with self.assertRaises(ConfigError):
+            daemon._initialize_identity()
 
 
 if __name__ == "__main__":

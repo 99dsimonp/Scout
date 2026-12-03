@@ -7,7 +7,7 @@ import re
 import time
 from dataclasses import replace
 from datetime import datetime
-from typing import Any, Callable, List, Optional
+from typing import Any, Callable, List, Optional, Tuple
 
 from .bitbucket import BitbucketError
 from .config import ConfigError
@@ -27,6 +27,21 @@ class PublicationHalted(RuntimeError):
 def author_ids(comment: dict) -> set:
     user = comment.get("user") or {}
     return {str(user[key]) for key in ("account_id", "uuid") if user.get(key)}
+
+
+def discover_identity(bitbucket, configured: Optional[str]) -> Tuple[Optional[str], set]:
+    """Return Scout's immutable Bitbucket identity and the identities that GET /user reports.
+
+    A configured bot_account_id that conflicts with a successful discovery is an error.
+    """
+    discovered = set()
+    try:
+        discovered = author_ids({"user": bitbucket.current_user()})
+    except BitbucketError as exc:
+        LOG.warning("Bitbucket identity discovery unavailable: %s", exc)
+    if configured and discovered and configured not in discovered:
+        raise ConfigError("bitbucket.bot_account_id conflicts with the authenticated Bitbucket account")
+    return configured or (sorted(discovered)[0] if discovered else None), discovered
 
 
 def comment_resolved(comment: dict) -> bool:
@@ -125,15 +140,7 @@ class InlinePublisher:
         self.halted = False
 
     def initialize_identity(self) -> None:
-        configured = self.config.bitbucket.bot_account_id
-        discovered = set()
-        try:
-            discovered = author_ids({"user": self.bitbucket.current_user()})
-        except BitbucketError as exc:
-            LOG.warning("Bitbucket identity discovery unavailable: %s", exc)
-        if configured and discovered and configured not in discovered:
-            raise ConfigError("bitbucket.bot_account_id conflicts with the authenticated Bitbucket account")
-        self.identity = configured or (sorted(discovered)[0] if discovered else None)
+        self.identity, discovered = discover_identity(self.bitbucket, self.config.bitbucket.bot_account_id)
         if not self.identity:
             if len(self.config.agents.providers) > 1:
                 raise ConfigError("multi-provider inline reviews require bitbucket.bot_account_id or GET /user identity")

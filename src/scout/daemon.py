@@ -19,7 +19,7 @@ from .codex import CodexRunner
 from .comment_request import CommentRequestValidationError, has_scout_mention
 from .config import AppConfig, ConfigError, CredentialStore
 from .gitops import GitError, GitManager
-from .inline_publisher import author_ids
+from .inline_publisher import author_ids, discover_identity
 from .jira import JiraClient, JiraCredentials, JiraError, find_issue_key
 from .models import PullRequest
 from .prompt import build_provider_prompt
@@ -131,9 +131,25 @@ class ScoutDaemon:
         recovered = self.state.recover_abandoned_jobs()
         if recovered:
             LOG.info("recovered abandoned active review jobs count=%s", recovered)
-        if getattr(getattr(self.config, "review", None), "output_mode", "reports") == "inline_comments":
-            self._inline_dispatch().publisher.initialize_identity()
+        self._initialize_identity()
         self.cleanup_old_artifacts()
+
+    def _initialize_identity(self) -> None:
+        identity = None
+        if getattr(getattr(self.config, "review", None), "output_mode", "reports") == "inline_comments":
+            publisher = self._inline_dispatch().publisher
+            publisher.initialize_identity()
+            identity = publisher.identity
+        elif self._council_enabled():
+            identity, discovered = discover_identity(self.bitbucket, self.config.bitbucket.bot_account_id)
+            if identity:
+                self.current_bot_identities = discovered | {identity}
+                for item in self.current_bot_identities:
+                    self.state.inline.remember_identity(item, "discovered" if item in discovered else "configured")
+                self.trusted_bot_identities = set(self.state.inline.verified_identities())
+        if self._council_enabled() and not identity:
+            raise ConfigError("the council needs Scout's own Bitbucket identity: set bitbucket.bot_account_id "
+                              "or use credentials that can read GET /user")
 
     def validate_startup(self) -> None:
         for repo in self.config.bitbucket.repositories:
@@ -413,7 +429,28 @@ class ScoutDaemon:
                 LOG.warning("cannot resolve requested inline snapshot repo=%s pr=%s error=%s", pr.repo_slug, pr.pr_id, exc)
 
     def _own_identities(self) -> set:
-        return set(self._inline_dispatch().publisher.trusted_identities)
+        """Every identity Scout has posted as, including identities of earlier credentials."""
+        if getattr(self.config.review, "output_mode", "reports") == "inline_comments":
+            return set(self._inline_dispatch().publisher.trusted_identities)
+        return set(getattr(self, "trusted_bot_identities", ()))
+
+    def _current_identities(self) -> set:
+        if getattr(self.config.review, "output_mode", "reports") == "inline_comments":
+            return set(self._inline_dispatch().publisher.current_identities)
+        return set(getattr(self, "current_bot_identities", ()))
+
+    def _council_pr_eligible(self, pr: PullRequest) -> bool:
+        repo = self.repository_configs.get(pr.repo_slug)
+        return (repo is not None and pr.state == "OPEN" and getattr(repo, "review_enabled", True)
+                and not self._is_ignored_source_branch(repo, pr.source_branch)
+                and not self._is_ignored_target_branch(repo, pr.destination_branch)
+                and (not pr.is_draft or self._council_on_draft(repo)))
+
+    def _council_on_draft(self, repo) -> bool:
+        if getattr(repo, "council_on_draft_pull_requests", False):
+            return True
+        return (getattr(self.config.review, "output_mode", "reports") == "reports"
+                and not getattr(repo, "ignore_draft_pull_requests", False))
 
     def _resolve_inline_snapshot(self, pr: PullRequest) -> PullRequest:
         mirror = self.git.ensure_mirror(pr.workspace, pr.repo_slug, self.clone_urls[pr.repo_slug])
