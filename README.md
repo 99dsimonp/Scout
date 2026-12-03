@@ -75,7 +75,7 @@ sudo scout-setup \
 
 | Flag | Effect |
 | --- | --- |
-| `--bitbucket-url` | Repository or PR URL. Run setup again with another URL to add more repositories. |
+| `--bitbucket-url` | Repository or PR URL. Run setup again with another URL to add more repositories, or use `scout --add-repository` (see [Repositories](#repositories)). |
 | `--bitbucket-oauth-client-id-file`<br>`--bitbucket-oauth-client-secret-file` | Use OAuth client credentials instead of username/API key. |
 | `--bitbucket-ssh-key-file` | Install an existing SSH deploy key. Without one (dedicated-user mode), setup generates a key and prints the public key to add as a read-only access key. |
 | `--logged-in-cli-current-user` | Run the service as your login user so it can reuse your existing Codex/Claude login. This is less isolated than the default dedicated `scout` user. |
@@ -133,6 +133,24 @@ context_ref = "master"                     # defaults to the remote default bran
 > Related repositories don't affect review identity. Bump
 > `review.policy_version` after you change them if open PRs should be reviewed
 > again.
+
+To add a repository while the service runs, use the interactive command:
+
+```bash
+sudo scout --config /etc/scout/config.toml --add-repository
+```
+
+It asks for the repository URL or slug and the options above, then appends a
+`[[bitbucket.repositories]]` block to the config. It does not change the
+other text in the file. The running service finds the new repository at its
+next poll, validates access, and starts to poll it. A restart is not
+necessary. The Bitbucket credentials and the SSH key of the service must have
+read access to the new repository. If the validation fails, the service logs
+an error and tries again at the next poll.
+
+The service applies only added repositories at runtime. Changes to existing
+repositories or to other sections apply after a restart. The service logs a
+warning when the file contains such changes.
 
 ### Providers
 
@@ -289,6 +307,7 @@ reviews. You don't need to run `scout-setup` again.
 | --- | --- |
 | `scout --check-config` | Validate config without contacting Bitbucket or providers |
 | `scout --once` | Run a single poll/review pass |
+| `scout --add-repository` | Add a repository to the config interactively. The running service applies it at its next poll |
 | `scout --usage-summary [--repo R] [--pr N]` | Summarize provider token and cost usage |
 | `scout --list-unresolved-publications` | List inline comments whose delivery is uncertain |
 | `scout --retry-publication ROUND_ID` | Retry delivery without rerunning providers |

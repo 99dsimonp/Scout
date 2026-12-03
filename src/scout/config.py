@@ -213,6 +213,10 @@ def load_config(path: str) -> AppConfig:
     return parse_config(raw)
 
 
+def parse_config_bytes(data: bytes) -> AppConfig:
+    return parse_config(tomllib.loads(data.decode("utf-8")))
+
+
 def parse_config(raw: Dict[str, Any]) -> AppConfig:
     service = raw.get("service", {})
     bitbucket = raw.get("bitbucket", {})
