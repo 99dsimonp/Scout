@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Dict, Iterator, List, Optional, Sequence
 
 from .models import PullRequest, legacy_report_review_key, review_key
+from .council_state import CouncilState
 from .inline_state import InlineState
 
 
@@ -56,6 +57,7 @@ class StateStore:
     def __init__(self, path: str):
         self.path = path
         self.inline = InlineState(self)
+        self.council = CouncilState(self)
 
     def initialize(self) -> None:
         Path(self.path).parent.mkdir(parents=True, exist_ok=True)
@@ -178,6 +180,7 @@ class StateStore:
             self._migrate_failed_permanent_jobs(conn)
             self._migrate_legacy_report_review_keys(conn)
             self.inline.initialize(conn)
+            self.council.initialize(conn)
             # Create these after legacy migrations that may rebuild review_jobs.
             conn.executescript(
                 """
@@ -961,6 +964,7 @@ class StateStore:
                 """.format(open_filter=open_filter),
                 (workspace, repo_slug, *params),
             )
+            self.council.prune_closed(conn, workspace, repo_slug, open_filter, params, utcnow())
             result = conn.execute(
                 """
                 delete from pull_request_state
@@ -1255,6 +1259,7 @@ class StateStore:
                 updated_at=? where status in ('selecting','publishing') and lease_token is not null""", (now,))
             conn.execute("""update inline_publication_intents set status='unknown',uncertain=1,
                 version=version+1,updated_at=? where status='sending'""", (now,))
+            self.council.recover(conn, now)
             return int(result.rowcount or 0)
 
     def get_active_provider_cooldown(self, provider: str) -> Optional[str]:
