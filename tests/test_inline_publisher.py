@@ -461,6 +461,23 @@ class PublisherIntegrationTests(unittest.TestCase):
         self.assertEqual(self.publisher.publish_round(later["id"], later["lease_token"], lambda: self.pr), "completed")
         return self.bitbucket.posts[1:]
 
+    def test_standard_survives_selection_and_its_comment_covers_a_rerun(self):
+        result = valid_review()
+        result["annotations"][0]["standard"] = "error-handling"
+        record = self.ready_round({"codex": result, "claude": result})
+        self.publisher.publish_round(record["id"], record["lease_token"], lambda: self.pr)
+        self.store.inline.release_round(record["id"], record["lease_token"], status="completed")
+        self.assertEqual(len(self.bitbucket.posts), 1)
+        self.assertIn("\n\nStandard: error-handling\n\n", self.bitbucket.posts[0])
+        intent = self.store.inline.list_intents(round_id=record["id"])[0]
+        self.assertEqual(intent["payload"]["finding"]["annotation"]["standard"], "error-handling")
+
+        later = self.store.inline.create_round(self.pr, ("codex",), "v1", "v1", trigger="request")
+        self.store.inline.save_result(self.store.claim_next_pending_job({"codex": 120}), result)
+        later = self.store.inline.claim_round(later["id"], 120)
+        plan = exact_selection(make_candidates(later), self.publisher.history(later))
+        self.assertEqual(plan.retained_ids, [])
+
     def test_fully_covered_rerun_posts_one_notice_naming_open_comments(self):
         posts = self.rerun({"codex": valid_review()})
         self.assertEqual(len(posts), 1)

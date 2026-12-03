@@ -23,6 +23,7 @@ Behavior, invariants, and rationale live in [DESIGN.md](DESIGN.md).
 - [Install](#install)
 - [Setup](#setup)
 - [Configuration](#configuration)
+- [Standards](#standards)
 - [Output modes](#output-modes)
 - [Feature council](#feature-council)
 - [Operations](#operations)
@@ -75,7 +76,7 @@ sudo scout-setup \
 
 | Flag | Effect |
 | --- | --- |
-| `--bitbucket-url` | Repository or PR URL. Run setup again with another URL to add more repositories. |
+| `--bitbucket-url` | Repository or PR URL. Run setup again with another URL to add more repositories, or use `scout --add-repository` (see [Repositories](#repositories)). |
 | `--bitbucket-oauth-client-id-file`<br>`--bitbucket-oauth-client-secret-file` | Use OAuth client credentials instead of username/API key. |
 | `--bitbucket-ssh-key-file` | Install an existing SSH deploy key. Without one (dedicated-user mode), setup generates a key and prints the public key to add as a read-only access key. |
 | `--logged-in-cli-current-user` | Run the service as your login user so it can reuse your existing Codex/Claude login. This is less isolated than the default dedicated `scout` user. |
@@ -133,6 +134,24 @@ context_ref = "master"                     # defaults to the remote default bran
 > Related repositories don't affect review identity. Bump
 > `review.policy_version` after you change them if open PRs should be reviewed
 > again.
+
+To add a repository while the service runs, use the interactive command:
+
+```bash
+sudo scout --config /etc/scout/config.toml --add-repository
+```
+
+It asks for the repository URL or slug and the options above, then appends a
+`[[bitbucket.repositories]]` block to the config. It does not change the
+other text in the file. The running service finds the new repository at its
+next poll, validates access, and starts to poll it. A restart is not
+necessary. The Bitbucket credentials and the SSH key of the service must have
+read access to the new repository. If the validation fails, the service logs
+an error and tries again at the next poll.
+
+The service applies only added repositories at runtime. Changes to existing
+repositories or to other sections apply after a restart. The service logs a
+warning when the file contains such changes.
 
 ### Jira ticket context
 
@@ -256,6 +275,32 @@ model = "gpt-6.1-sol"
 effort = "medium"
 timeout_seconds = 120
 ```
+
+## Standards
+
+Put your coding standards in `.scout/standards/` of a reviewed repository, one
+Markdown file for each standard. Only files directly in that directory count.
+The file name without `.md` is the standard id. Scout gives the standards to the
+reviewers, and each finding for a broken standard names it with a
+`Standard: <id>` line.
+
+```markdown
+<!-- .scout/standards/error-handling.md -->
+# Error handling
+
+- Do not catch an exception and ignore it. Log it or raise it again.
+- A function that changes state must roll back the change when it fails.
+```
+
+Scout reads the standards from the merge base, not from the PR. A PR that
+changes a standard does not change the policy that reviews it. Scout skips a
+file over 16 KiB, a file that is not UTF-8, a file with an id that is not a
+simple name (letters, digits, `.`, `_`, `-`), and all files after the first 20.
+It logs a warning for each skipped file.
+
+> [!NOTE]
+> Standards do not affect review identity. Bump `review.policy_version` after
+> you change them if open PRs should be reviewed again.
 
 ## Output modes
 
@@ -422,6 +467,7 @@ reviews. You don't need to run `scout-setup` again.
 | --- | --- |
 | `scout --check-config` | Validate config without contacting Bitbucket or providers |
 | `scout --once` | Run a single poll/review pass |
+| `scout --add-repository` | Add a repository to the config interactively. The running service applies it at its next poll |
 | `scout --usage-summary [--repo R] [--pr N]` | Summarize provider token and cost usage |
 | `scout --list-unresolved-publications` | List inline comments whose delivery is uncertain, and council runs in `publication_failed` |
 | `scout --retry-publication ROUND_ID` | Retry delivery without rerunning providers |

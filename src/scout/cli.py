@@ -6,6 +6,7 @@ import logging
 import sys
 from pathlib import Path
 
+from .add_repository import add_repository
 from .config import CredentialStore, load_config
 from .daemon import ScoutDaemon
 from .runtime_lock import RuntimeLock, RuntimeLockError
@@ -38,6 +39,11 @@ def main(argv=None) -> int:
         action="store_true",
         help="Print provider token usage grouped by PR and provider, sorted by total tokens.",
     )
+    parser.add_argument(
+        "--add-repository",
+        action="store_true",
+        help="Ask for a Bitbucket repository and add it to the config. The running service applies it at its next poll.",
+    )
     parser.add_argument("--repo", help="Limit --usage-summary to one repository slug")
     parser.add_argument("--pr", type=int, help="Limit --usage-summary to one pull request id")
     publication = parser.add_mutually_exclusive_group()
@@ -51,6 +57,11 @@ def main(argv=None) -> int:
     publication_command = args.list_unresolved_publications or args.resolve_publication or args.retry_publication
     if publication_command and (args.once or args.check_config or args.check_startup or args.recover_abandoned_jobs or args.reset_state_db or args.usage_summary):
         parser.error("publication commands cannot be combined with daemon, check, or recovery commands")
+    if args.add_repository and (
+        publication_command or args.once or args.check_config or args.check_startup
+        or args.recover_abandoned_jobs or args.reset_state_db or args.usage_summary
+    ):
+        parser.error("--add-repository cannot be combined with other commands")
     if args.resolve_publication:
         if args.expected_version is None or args.outcome is None:
             parser.error("--resolve-publication requires --expected-version and --outcome")
@@ -69,6 +80,8 @@ def main(argv=None) -> int:
     if (args.repo or args.pr) and not args.usage_summary:
         parser.error("--repo and --pr are only valid with --usage-summary")
 
+    if args.add_repository:
+        return add_repository(args.config)
     config = load_config(args.config)
     if publication_command:
         state = StateStore(config.service.state_db)
@@ -132,7 +145,7 @@ def main(argv=None) -> int:
         daemon = ScoutDaemon(config, CredentialStore())
         daemon.run_once()
     else:
-        daemon = ScoutDaemon(config, CredentialStore())
+        daemon = ScoutDaemon(config, CredentialStore(), config_path=args.config)
         daemon.run_forever()
     return 0
 
