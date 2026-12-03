@@ -365,6 +365,15 @@ class CouncilTriggerTests(CouncilDaemonCase):
         self.assertIn("ABC-9", daemon.providers["codex"].structured[0]["prompt"])
         self.assertIn("Scout cannot read ABC-9", daemon.bitbucket.posts[0])
 
+    def test_requested_run_satisfies_the_initial_trigger(self):
+        daemon = self.daemon
+        self.create_run()
+        daemon.poll_once()
+        self.assertEqual(daemon.jira.calls, [])
+        self.drive()
+        daemon.poll_once()
+        self.assertEqual([run["trigger"] for run in daemon.state.council.list_runs()], ["request"])
+
     def test_request_while_run_is_active_is_ignored(self):
         daemon = self.daemon
         daemon.poll_once()

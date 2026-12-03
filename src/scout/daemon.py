@@ -504,7 +504,8 @@ class ScoutDaemon:
 
     def _queue_council_initial(self, pr: PullRequest) -> None:
         # Only PRs opened after the council was first enabled get a run without a request.
-        if not _later(pr.created_on, self._council_enabled_at()) or self.state.council.has_initial_run(pr):
+        # Any earlier run of the PR, also a requested one, makes the initial run unnecessary.
+        if not _later(pr.created_on, self._council_enabled_at()) or self.state.council.has_run(pr):
             return
         self._create_council_run(pr, "initial")
 

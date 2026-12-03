@@ -1132,6 +1132,8 @@ not trigger Scout, and a forged marker must not confuse publication recovery.
   `created_on` is later get an initial run; older open PRs get a run only on
   request. A partial unique index allows one initial run for each PR, so a
   second poll, a draft-to-ready change, or a restart gives no second run.
+  Any earlier run of the PR, also a requested run, stops the initial run.
+  Scout checks this before it reads Jira.
 - Request: a comment that matches `@scout council` starts a new run in both
   output modes. The match is deterministic and Scout tests it before the
   review request classifier, so it can never start a review round. Scout

@@ -107,10 +107,10 @@ class CouncilState:
         with self.store.connect() as conn:
             return [self._run(conn, row) for row in conn.execute(sql + " order by created_at,id", params).fetchall()]
 
-    def has_initial_run(self, pr: PullRequest) -> bool:
+    def has_run(self, pr: PullRequest) -> bool:
         with self.store.connect() as conn:
-            return conn.execute("""select 1 from council_runs where workspace=? and repo_slug=? and pr_id=?
-                and trigger='initial'""", (pr.workspace, pr.repo_slug, pr.pr_id)).fetchone() is not None
+            return conn.execute("select 1 from council_runs where workspace=? and repo_slug=? and pr_id=?",
+                                (pr.workspace, pr.repo_slug, pr.pr_id)).fetchone() is not None
 
     def has_active_run(self, pr: PullRequest) -> bool:
         with self.store.connect() as conn:
@@ -144,8 +144,9 @@ class CouncilState:
                 conn.execute("""insert into processed_pr_comments(workspace,repo_slug,pr_id,comment_id,updated_on,
                     review_requested,processed_at) values(?,?,?,?,?,0,?)""",
                     (*scope, str(request_comment[0]), request_comment[1], now))
+            # Any earlier run, also a requested one, satisfies the one initial run of a PR.
             if trigger == "initial" and conn.execute("""select 1 from council_runs where workspace=? and repo_slug=?
-                    and pr_id=? and trigger='initial'""", scope).fetchone():
+                    and pr_id=?""", scope).fetchone():
                 return None
             if self._active(conn, scope):
                 return None
