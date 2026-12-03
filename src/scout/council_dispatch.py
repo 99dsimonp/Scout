@@ -30,6 +30,19 @@ from .usage import parse_provider_usage
 LOG = logging.getLogger(__name__)
 
 
+def _keep_lease(stop: threading.Event, lost: threading.Event, lease_seconds: int, renew) -> None:
+    """Renew a lease until `stop`. Any failure sets `lost`, so the worker stops its call."""
+    while not stop.wait(min(30, lease_seconds / 3)):
+        try:
+            renewed = renew()
+        except Exception:
+            LOG.exception("council lease renewal failed")
+            renewed = False
+        if not renewed:
+            lost.set()
+            return
+
+
 class CouncilDispatch:
     def __init__(self, daemon):
         self.daemon = daemon
@@ -123,10 +136,7 @@ class CouncilDispatch:
                 raise ProviderSuperseded("council publication lease lost")
 
         def heartbeat():
-            while not stop.wait(min(30, lease_seconds / 3)):
-                if not self.state.renew_publication(run["id"], token, lease_seconds):
-                    lost.set()
-                    return
+            _keep_lease(stop, lost, lease_seconds, lambda: self.state.renew_publication(run["id"], token, lease_seconds))
 
         heartbeat_thread = threading.Thread(target=heartbeat, name="council-publication-{}".format(run["id"][:12]), daemon=True)
         heartbeat_thread.start()
@@ -275,10 +285,8 @@ class CouncilDispatch:
         stop, lost = threading.Event(), threading.Event()
 
         def heartbeat():
-            while not stop.wait(min(30, lease_seconds / 3)):
-                if not self.state.renew_turn(run["id"], round_, provider, token, lease_seconds):
-                    lost.set()
-                    return
+            _keep_lease(stop, lost, lease_seconds,
+                        lambda: self.state.renew_turn(run["id"], round_, provider, token, lease_seconds))
 
         heartbeat_thread = threading.Thread(target=heartbeat, name="council-turn-{}".format(run["id"][:12]), daemon=True)
         heartbeat_thread.start()
