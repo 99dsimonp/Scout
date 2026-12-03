@@ -385,6 +385,47 @@ subagent_max_per_lens = 1
 # title = "Claude PR Review"
 ```
 
+### Adding Repositories at Runtime
+
+An operator can add a repository without a restart. `scout --add-repository`
+asks for the repository and its options on the terminal. It appends one
+`[[bitbucket.repositories]]` block to the config file and writes only the keys
+that are different from the defaults. It does not rewrite the rest of the
+file, so comments and layout stay the same. Before it replaces the file, it
+parses the complete new text with the normal config parser. Thus it never
+writes a config that the service cannot load. It replaces the file atomically
+(temporary file in the same directory, then rename) and keeps the mode and
+owner of the original file. The command does not contact Bitbucket or git.
+The command derives the slug and the default SSH clone URL from a Bitbucket URL
+in the same way as `scout-setup`. It refuses a slug that is already in the
+config and related repositories that are not in the config.
+
+At the start of each poll, the long-running service reads the config file and
+compares it with the last file that it examined. When the file changed:
+
+- If the file is not valid, the service keeps the current configuration and
+  logs one error. It does not try again until the file changes again.
+- Repositories with a new slug become pending. For each pending repository,
+  the service does the same steps as at startup: Bitbucket API validation,
+  clone URL validation, and the state database upsert. If a validation fails,
+  the service logs an error and tries again at the next poll. A pending
+  repository becomes active only when all of its related repositories are
+  active, because review jobs read related repositories from the active set.
+- All other differences (a changed or removed repository, or any other
+  section) need a restart. The service logs one warning that names the
+  repositories and sections, and does not apply them.
+
+Only additions apply at runtime because an addition does not change work that
+is in progress. A removed or changed repository can have queued jobs, running
+workers, inline rounds, and mirrors that use the old values. Changes to other
+sections can change provider runners, slots, and review identity. A restart
+gives a clear point for these changes.
+
+Review workers read the repository map and clone URLs without a lock. The poll
+thread builds new config objects and new maps, and then replaces the
+references. It does not change an object that a worker can read. `--once` does
+not read the file again.
+
 ## Secret Handling
 
 Secrets must not be stored in `config.toml`.
