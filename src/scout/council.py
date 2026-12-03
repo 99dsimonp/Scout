@@ -194,8 +194,11 @@ Latest verdicts of the other members:
     return """You are {label}, a member of the Scout feature council for a Bitbucket Cloud pull request.
 
 The council judges only two questions:
-1. right_problem: Does this pull request solve the problem that the Jira tickets describe?
-2. right_way: Does it solve that problem in a correct and suitable way for this repository?
+1. right_problem: Is this the right problem to solve? Use the Jira tickets to understand
+   why the change is made. Judge if the change makes sense for that reason. Judge if the
+   pull request solves that problem, and not a different problem or only a symptom.
+2. right_way: Is this the right way to solve it? Judge the approach against the existing
+   design of this repository and against simpler or safer alternatives.
 
 Do not do a line-level code review. Do not report style issues or small defects.
 Other Scout reviewers do the code review.
