@@ -26,6 +26,7 @@ Behavior, invariants, and rationale live in [DESIGN.md](DESIGN.md).
 - [Standards](#standards)
 - [Output modes](#output-modes)
 - [Feature council](#feature-council)
+- [MCP diagnostics server](#mcp-diagnostics-server)
 - [Operations](#operations)
 - [Development](#development)
 
@@ -48,7 +49,7 @@ mkdir -p ~/rpmbuild/SOURCES
 git archive --format=tar.gz --prefix=scout-0.1.0/ \
   -o ~/rpmbuild/SOURCES/scout-0.1.0.tar.gz HEAD
 rpmbuild -ba packaging/scout.spec
-sudo dnf install -y ~/rpmbuild/RPMS/noarch/scout-0.1.0-4.el9.noarch.rpm
+sudo dnf install -y ~/rpmbuild/RPMS/noarch/scout-0.1.0-5.el9.noarch.rpm
 ```
 
 The package installs:
@@ -60,6 +61,7 @@ The package installs:
 | `/etc/scout/config.toml` | Configuration (kept on upgrade) |
 | `/etc/scout/review.schema.json` | Bundled review schema (replaced on upgrade) |
 | `/usr/lib/systemd/system/scout.service` | systemd unit |
+| `/usr/lib/systemd/system/scout-mcp.service` | systemd unit of the optional [MCP diagnostics server](#mcp-diagnostics-server) (not enabled) |
 
 ## Setup
 
@@ -443,6 +445,67 @@ call. With two members and one rebuttal round, a run costs at most five calls.
 > every member provider. Excerpts can show up in the council comment. Scout
 > removes `@` mentions from the model text before it posts the comment.
 
+## MCP diagnostics server
+
+`scout --mcp-server` is an optional, read-only [MCP](https://modelcontextprotocol.io)
+server. An MCP client, for example Claude Code, can then ask a running Scout host
+why a PR has no review, which jobs are stuck, or which provider is in cooldown.
+It runs as a separate process (`scout-mcp.service`). It never changes Scout
+state, and it never returns credentials or the config file.
+
+1. Enable it in `/etc/scout/config.toml`:
+
+   ```toml
+   [mcp]
+   enabled = true
+   listen_address = "127.0.0.1"   # default
+   port = 8765                    # default
+   token_credential = "mcp_token" # default
+   ```
+
+2. Create the token. The server does not start without it:
+
+   ```bash
+   openssl rand -hex 32 | sudo install -m 0600 /dev/stdin /etc/scout/secrets/mcp_token
+   ```
+
+3. Start the unit:
+
+   ```bash
+   sudo systemctl enable --now scout-mcp
+   ```
+
+   Run the unit as the same user as `scout.service`. If `scout-setup
+   --logged-in-cli-current-user` changed that user, add a drop-in with the same
+   `User=` and `Group=`.
+
+4. Connect the client. Use an SSH tunnel from your workstation:
+
+   ```bash
+   ssh -N -L 8765:127.0.0.1:8765 scout-host
+   claude mcp add --transport http scout http://127.0.0.1:8765/mcp \
+     --header "Authorization: Bearer <token>"
+   ```
+
+| Tool | Result |
+| --- | --- |
+| `service_overview` | Job counts for each status, active provider cooldowns, unresolved publication counts, whether a Scout process holds the runtime lock, configured repositories |
+| `list_jobs` | Review jobs, newest first, with attempts, last error, lease, and timestamps. Filters: repository, PR, status, provider |
+| `pull_request_detail` | All state of one PR: PR row, jobs, inline rounds with provider status and publication intents, council runs with turns |
+| `unresolved_publications` | The same data as `scout --list-unresolved-publications` |
+| `provider_run_output` | The end of the raw provider stdout and stderr logs of one directory below `state_dir/runs` |
+| `usage_summary` | The same data as `scout --usage-summary` |
+
+Every request must send `Authorization: Bearer <token>`. The server accepts
+only loopback `Origin` headers.
+
+> [!WARNING]
+> The server has no TLS, and the client sends the token in clear text. Keep the
+> default loopback `listen_address` and use an SSH tunnel. If you set another
+> address, put a TLS reverse proxy in front of the server. The tools show PR
+> titles, branch names, errors, and raw provider output. Give the token only to
+> persons who may read them.
+
 ## Operations
 
 ### Upgrading
@@ -473,6 +536,7 @@ reviews. You don't need to run `scout-setup` again.
 | `scout --retry-publication ROUND_ID` | Retry delivery without rerunning providers |
 | `scout --resolve-publication ID --expected-version V --outcome published --comment-id N` | Record that a comment did post |
 | `scout --resolve-publication ID --expected-version V --outcome absent` | Record that a comment did not post |
+| `scout --mcp-server` | Run the read-only [MCP diagnostics server](#mcp-diagnostics-server). `scout-mcp.service` runs this command |
 
 Every command takes `--config /etc/scout/config.toml`.
 

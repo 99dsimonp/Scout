@@ -9,8 +9,8 @@ class PackagingTests(unittest.TestCase):
     def test_rpm_spec_uses_pyproject_build_macros(self):
         spec = (ROOT / "packaging" / "scout.spec").read_text(encoding="utf-8")
 
-        self.assertIn("Release:        4%{?dist}", spec)
-        self.assertIn("Scout contributors <noreply@github.com> - 0.1.0-4", spec)
+        self.assertIn("Release:        5%{?dist}", spec)
+        self.assertIn("Scout contributors <noreply@github.com> - 0.1.0-5", spec)
         self.assertIn("BuildRequires:  pyproject-rpm-macros", spec)
         self.assertIn("%generate_buildrequires\n%pyproject_buildrequires -w", spec)
         self.assertIn("%pyproject_wheel", spec)
@@ -19,6 +19,18 @@ class PackagingTests(unittest.TestCase):
         self.assertIn("%files -f %{pyproject_files}", spec)
         self.assertNotIn("%py3_build", spec)
         self.assertNotIn("%py3_install", spec)
+
+    def test_rpm_installs_mcp_unit_without_daemon_ownership_settings(self):
+        spec = (ROOT / "packaging/scout.spec").read_text(encoding="utf-8")
+        unit = (ROOT / "packaging/scout-mcp.service").read_text(encoding="utf-8")
+
+        self.assertIn("packaging/scout-mcp.service %{buildroot}%{_unitdir}/scout-mcp.service", spec)
+        self.assertIn("%{_unitdir}/scout-mcp.service\n", spec)
+        self.assertIn("ExecStart=/usr/bin/scout --config /etc/scout/config.toml --mcp-server\n", unit)
+        self.assertIn("LoadCredential=mcp_token:/etc/scout/secrets/mcp_token\n", unit)
+        self.assertIn("User=scout\n", unit)
+        for setting in ("StateDirectory=", "LogsDirectory=", "ExecStartPre=", "ExecStopPost="):
+            self.assertNotIn("\n" + setting, unit)
 
     def test_legacy_setup_py_is_not_present(self):
         self.assertFalse((ROOT / "setup.py").exists())

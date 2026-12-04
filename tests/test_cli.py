@@ -313,6 +313,21 @@ clone_url = "git@bitbucket.org:ws/repo.git"
             daemon.initialize.assert_called_once_with()
             self.assertIn("startup checks OK", stdout.getvalue())
 
+    def test_mcp_server_refuses_when_mcp_section_is_disabled(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config_path = Path(tmp) / "config.toml"
+            config_path.write_text(
+                '[service]\nstate_dir = "{0}"\n[bitbucket]\nworkspace = "ws"\n'
+                '[[bitbucket.repositories]]\nslug = "repo"\nclone_url = "git@bitbucket.org:ws/repo.git"\n'.format(tmp),
+                encoding="utf-8",
+            )
+            stderr = io.StringIO()
+            with redirect_stderr(stderr):
+                exit_code = main(["--config", str(config_path), "--mcp-server"])
+
+        self.assertEqual(exit_code, 1)
+        self.assertIn("the MCP server is disabled", stderr.getvalue())
+
 if __name__ == "__main__":
     unittest.main()
 

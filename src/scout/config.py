@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ipaddress
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -224,6 +225,14 @@ class CouncilConfig:
 
 
 @dataclass(frozen=True)
+class McpConfig:
+    enabled: bool = False
+    listen_address: str = "127.0.0.1"
+    port: int = 8765
+    token_credential: str = "mcp_token"
+
+
+@dataclass(frozen=True)
 class AppConfig:
     service: ServiceConfig
     bitbucket: BitbucketConfig
@@ -235,6 +244,7 @@ class AppConfig:
     comments: CommentsConfig
     jira: Optional[JiraConfig] = None
     council: CouncilConfig = field(default_factory=CouncilConfig)
+    mcp: McpConfig = field(default_factory=McpConfig)
 
 
 def load_config(path: str) -> AppConfig:
@@ -549,6 +559,7 @@ def parse_config(raw: Dict[str, Any]) -> AppConfig:
         ),
         jira=jira_config,
         council=council_config,
+        mcp=_parse_mcp_config(raw.get("mcp")),
     )
 
 
@@ -868,6 +879,29 @@ def _parse_council_config(
         timeout_seconds=_positive_int(section.get("timeout_seconds", 1800), "council.timeout_seconds"),
         chair=chair,
         members=members,
+    )
+
+
+def _parse_mcp_config(section: Any) -> McpConfig:
+    if section is None:
+        return McpConfig()
+    if not isinstance(section, dict):
+        raise ConfigError("mcp must be a table")
+    listen_address = section.get("listen_address", "127.0.0.1")
+    try:
+        if not isinstance(listen_address, str):
+            raise ValueError(listen_address)
+        ipaddress.ip_address(listen_address)
+    except ValueError:
+        raise ConfigError("mcp.listen_address must be an IPv4 or IPv6 address")
+    port = section.get("port", 8765)
+    if isinstance(port, bool) or not isinstance(port, int) or not 1 <= port <= 65535:
+        raise ConfigError("mcp.port must be an integer from 1 to 65535")
+    return McpConfig(
+        enabled=_bool_value(section.get("enabled", False), "mcp.enabled"),
+        listen_address=listen_address,
+        port=port,
+        token_credential=_credential_name(section.get("token_credential", "mcp_token"), "mcp.token_credential"),
     )
 
 
