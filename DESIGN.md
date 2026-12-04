@@ -38,7 +38,8 @@ The project name is Scout. The main daemon should use Scout naming consistently:
 ## Non-Goals for v1
 
 - Public webhook endpoint.
-- Web UI or API server.
+- Web UI or API server. The one exception is the read-only MCP diagnostics
+  server (see "MCP Diagnostics Server").
 - Multi-node scheduling.
 - Credential/account rotation.
 - Quota bypassing through user account pools.
@@ -94,7 +95,8 @@ The daemon owns all privileged responsibilities:
 - Publish reports and annotations.
 - Apply retries, cooldowns, and timeouts.
 
-The daemon should not expose an HTTP listener in v1.
+The daemon should not expose an HTTP listener in v1. The optional MCP
+diagnostics server is a separate process.
 
 ## Future Webhook Service
 
@@ -2111,6 +2113,48 @@ v1 can rely on journald. Later phases may add:
 - Prometheus metrics endpoint.
 - Prometheus textfile collector output.
 - Admin CLI for resync, retry, and diagnostics.
+
+## MCP Diagnostics Server
+
+`scout --mcp-server` (unit `scout-mcp.service`) is an optional, read-only MCP
+server for operators. It is a separate process. It is not part of the daemon,
+and the daemon does not need it.
+
+Protocol: a stateless subset of MCP Streamable HTTP. One endpoint, `POST /mcp`.
+Each response is one `application/json` body. There are no SSE streams and no
+sessions. `GET` gets 405. The server supports `initialize`, `ping`,
+`tools/list`, `tools/call`, and notifications (202, no body). It has only tools:
+no resources and no prompts. A tool failure is a tool result with `isError`.
+The implementation uses only the standard library (`http.server`).
+
+Invariants:
+
+- Read-only. The server never calls `StateStore.initialize()`, never migrates,
+  and never writes. Each tool call opens one short SQLite connection with
+  `mode=ro` and one read transaction, so the server does not block WAL
+  checkpoints of the daemon. A missing database or table gives a tool error.
+- The server does not take the runtime lock. It reads `/proc/locks` to find if
+  a Scout process holds `state_dir/scout.lock`. A lock attempt, also a shared
+  one, could make the daemon fail its exclusive lock at startup.
+- A bearer token is always necessary. It comes from the systemd credential
+  `mcp.token_credential` and is compared in constant time. The server does not
+  start without a non-empty token. There is no mode without authentication.
+- The server answers 403 to a request with a non-loopback `Origin` header, to
+  prevent DNS rebinding.
+- The default listen address is `127.0.0.1`. The server has no TLS. For another
+  address, the operator must use an SSH tunnel or a TLS reverse proxy.
+- The server never returns credentials or the config file. It returns only the
+  slug and `review_enabled` of each configured repository.
+- `provider_run_output` reads only `*-stdout.log` and `*-stderr.log` files
+  below `state_dir/runs`. It rejects paths that resolve outside that
+  directory, ignores symbolic links, and returns only the end of each file.
+- All list and text sizes have limits. A result tells when the server cut data.
+
+The unit runs as the user of `scout.service`, with the same hardening. It does
+not set `StateDirectory=`, because `scout.service` owns `/var/lib/scout`. The
+state directory stays writable for the unit: a read-only SQLite connection to a
+WAL database must create the `-wal` and `-shm` files when the daemon is
+stopped.
 
 ## Security and Compliance Notes
 

@@ -313,6 +313,36 @@ class ConfigTests(unittest.TestCase):
             with self.subTest(change=change), self.assertRaises(ConfigError):
                 parse_config({key: value for key, value in dict(raw, **change).items() if value is not None})
 
+    def test_parse_mcp_section(self):
+        bitbucket = {
+            "workspace": "ws",
+            "repositories": [{"slug": "repo", "clone_url": "git@bitbucket.org:ws/repo.git"}],
+        }
+        default = parse_config({"bitbucket": bitbucket}).mcp
+        self.assertEqual(
+            (default.enabled, default.listen_address, default.port, default.token_credential),
+            (False, "127.0.0.1", 8765, "mcp_token"),
+        )
+        config = parse_config({"bitbucket": bitbucket, "mcp": {
+            "enabled": True, "listen_address": "::1", "port": 9000, "token_credential": "token"}}).mcp
+        self.assertEqual(
+            (config.enabled, config.listen_address, config.port, config.token_credential),
+            (True, "::1", 9000, "token"),
+        )
+        for mcp in (
+            {"enabled": "yes"},
+            {"listen_address": "localhost"},
+            {"listen_address": 1},
+            {"port": 0},
+            {"port": 65536},
+            {"port": "8765"},
+            {"port": True},
+            {"token_credential": ""},
+            {"token_credential": "../token"},
+        ):
+            with self.subTest(mcp=mcp), self.assertRaises(ConfigError):
+                parse_config({"bitbucket": bitbucket, "mcp": mcp})
+
     def test_rejects_unknown_bitbucket_auth(self):
         with self.assertRaises(ConfigError):
             parse_config(

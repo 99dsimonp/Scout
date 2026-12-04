@@ -7,8 +7,9 @@ import sys
 from pathlib import Path
 
 from .add_repository import add_repository
-from .config import CredentialStore, load_config
+from .config import ConfigError, CredentialStore, load_config
 from .daemon import ScoutDaemon
+from .mcp_server import serve
 from .runtime_lock import RuntimeLock, RuntimeLockError
 from .state import StateStore
 from .usage import summarize_usage_log
@@ -44,6 +45,11 @@ def main(argv=None) -> int:
         action="store_true",
         help="Ask for a Bitbucket repository and add it to the config. The running service applies it at its next poll.",
     )
+    parser.add_argument(
+        "--mcp-server",
+        action="store_true",
+        help="Run the read-only MCP diagnostics server. The [mcp] config section must enable it.",
+    )
     parser.add_argument("--repo", help="Limit --usage-summary to one repository slug")
     parser.add_argument("--pr", type=int, help="Limit --usage-summary to one pull request id")
     publication = parser.add_mutually_exclusive_group()
@@ -62,6 +68,11 @@ def main(argv=None) -> int:
         or args.recover_abandoned_jobs or args.reset_state_db or args.usage_summary
     ):
         parser.error("--add-repository cannot be combined with other commands")
+    if args.mcp_server and (
+        publication_command or args.add_repository or args.once or args.check_config or args.check_startup
+        or args.recover_abandoned_jobs or args.reset_state_db or args.usage_summary
+    ):
+        parser.error("--mcp-server cannot be combined with other commands")
     if args.resolve_publication:
         if args.expected_version is None or args.outcome is None:
             parser.error("--resolve-publication requires --expected-version and --outcome")
@@ -100,6 +111,8 @@ def main(argv=None) -> int:
             return 1
         print("publication updated")
         return 0
+    if args.mcp_server:
+        return _run_mcp_server(config)
     if args.check_config:
         print("configuration OK")
         return 0
@@ -147,6 +160,21 @@ def main(argv=None) -> int:
     else:
         daemon = ScoutDaemon(config, CredentialStore(), config_path=args.config)
         daemon.run_forever()
+    return 0
+
+
+def _run_mcp_server(config) -> int:
+    logging.basicConfig(
+        level=getattr(logging, config.service.log_level.upper(), logging.INFO),
+        format="%(asctime)s %(levelname)s %(name)s %(message)s",
+    )
+    try:
+        serve(config, CredentialStore())
+    except (ConfigError, OSError) as exc:
+        print("mcp-server refused: {}".format(exc), file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        pass
     return 0
 
 

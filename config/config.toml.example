@@ -100,6 +100,17 @@ clone_url = "git@bitbucket.org:my-workspace/repo-b.git"
 # model = "gpt-6.1-sol"
 # effort = "medium"
 
+# Optional read-only MCP diagnostics server. It runs as a separate process:
+# scout --mcp-server (unit scout-mcp.service). Each request must send the
+# token of the systemd credential token_credential as a bearer token. The
+# server has no TLS. If listen_address is not a loopback address, put an SSH
+# tunnel or a TLS reverse proxy in front of it.
+# [mcp]
+# enabled = true
+# listen_address = "127.0.0.1"
+# port = 8765
+# token_credential = "mcp_token"
+
 [polling]
 enabled = true
 interval_seconds = 600

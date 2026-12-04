@@ -1,6 +1,6 @@
 Name:           scout
 Version:        0.1.0
-Release:        4%{?dist}
+Release:        5%{?dist}
 Summary:        Scout Bitbucket Cloud PR AI review service
 License:        Apache-2.0
 BuildArch:      noarch
@@ -38,6 +38,7 @@ install -D -m 0644 config/config.toml.example %{buildroot}%{_sysconfdir}/scout/c
 install -D -m 0644 config/review.schema.json %{buildroot}%{_sysconfdir}/scout/review.schema.json
 install -D -m 0644 config/review.schema.json %{buildroot}%{_datadir}/scout/review.schema.json
 install -D -m 0644 packaging/scout.service %{buildroot}%{_unitdir}/scout.service
+install -D -m 0644 packaging/scout-mcp.service %{buildroot}%{_unitdir}/scout-mcp.service
 install -D -m 0755 scripts/setup.sh %{buildroot}%{_bindir}/scout-setup
 
 %pre
@@ -48,13 +49,13 @@ getent passwd scout >/dev/null || \
 exit 0
 
 %post
-%systemd_post scout.service
+%systemd_post scout.service scout-mcp.service
 
 %preun
-%systemd_preun scout.service
+%systemd_preun scout.service scout-mcp.service
 
 %postun
-%systemd_postun_with_restart scout.service
+%systemd_postun_with_restart scout.service scout-mcp.service
 
 %files -f %{pyproject_files}
 %license LICENSE
@@ -65,8 +66,12 @@ exit 0
 %{_sysconfdir}/scout/review.schema.json
 %{_datadir}/scout/review.schema.json
 %{_unitdir}/scout.service
+%{_unitdir}/scout-mcp.service
 
 %changelog
+* Fri Dec 04 2026 Scout contributors <noreply@github.com> - 0.1.0-5
+- Add the read-only MCP diagnostics server and the scout-mcp.service unit
+
 * Wed Sep 30 2026 Scout contributors <noreply@github.com> - 0.1.0-4
 - Review PR-caused dead code, duplicate implementations, and low-value tests
 - Include PR discussion threads and respect explicit out-of-scope replies

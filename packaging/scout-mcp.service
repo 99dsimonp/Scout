@@ -1,0 +1,30 @@
+[Unit]
+Description=Scout read-only MCP diagnostics server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=scout
+Group=scout
+Environment=HOME=/var/lib/scout
+ExecStart=/usr/bin/scout --config /etc/scout/config.toml --mcp-server
+Restart=on-failure
+RestartSec=10
+
+# Create the token file before you start the unit. The server refuses to start
+# without the token.
+LoadCredential=mcp_token:/etc/scout/secrets/mcp_token
+
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+# scout.service owns /var/lib/scout, so this unit does not set StateDirectory=.
+# The server opens SQLite read-only. A read-only connection to a WAL database
+# creates the -wal and -shm files when the daemon is stopped, so the directory
+# must be writable. Run this unit as the same user as scout.service.
+ReadWritePaths=/var/lib/scout
+
+[Install]
+WantedBy=multi-user.target
